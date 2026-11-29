@@ -663,6 +663,7 @@ class ToolRunner:
 
 tool_runner = ToolRunner()
 READ_ONLY_TOOLS = {"Dataset inspection"}
+PREVIEW_GRID_TOOL = "Preview grid"   # renders images with a run's saved LoRAs: needs the GPU to itself, touches no dataset
 GPU_TOOLS = {"Bucketing", "Auto-captioning"}
 
 
@@ -699,6 +700,8 @@ def tool_blocks_training(dataset_dir) -> Tuple[str | None, str | None]:
     name, folder = tool_runner.busy_info()
     if name is None or name in READ_ONLY_TOOLS:
         return None, None
+    if name == PREVIEW_GRID_TOOL:
+        return "⚠️ A preview grid is being generated on the GPU — wait for it to finish or press ⏹ Stop, then start training.", None
     if folder is None or dataset_dir is None or same_folder(folder, dataset_dir):
         return f"⚠️ {name} is still running on this dataset — wait for it to finish, then start training.", None
     if name in GPU_TOOLS:
@@ -2897,39 +2900,10 @@ def build_checkpoint_grid(run_dir: Path, max_rows: int = 40) -> Tuple[Path | Non
         name = cfg.get("output_name", "")
     except Exception:
         name = ""
-    with Image.open(next(iter(samples.values()))) as first:
-        aspect = first.height / first.width
-    cell_w = 256
-    cell_h = max(64, int(cell_w * aspect))
-    label_w, header_h, pad = 150, 32, 6
-    W = label_w + len(prompts) * (cell_w + pad) + pad
-    H = header_h + len(steps) * (cell_h + pad) + pad
-    grid = Image.new("RGB", (W, H), (24, 26, 33))
-    from PIL import ImageDraw, ImageFont
-    draw = ImageDraw.Draw(grid)
-    try:
-        font, small_font = ImageFont.load_default(size=18), ImageFont.load_default(size=13)
-    except TypeError:  # Pillow < 10.1
-        font = small_font = ImageFont.load_default()
-    for c, idx in enumerate(prompts):
-        draw.text((label_w + pad + c * (cell_w + pad), 8), f"prompt {idx + 1}", fill=(220, 220, 230), font=font)
-    for r, step in enumerate(steps):
-        y = header_h + pad + r * (cell_h + pad)
-        draw.text((10, y + 6), f"step {step}", fill=(235, 235, 245), font=font)
-        if name and (run_dir / f"{name}-step{step:08d}.safetensors").exists():
-            draw.text((10, y + 30), "LoRA saved", fill=(158, 206, 106), font=small_font)
-        for c, idx in enumerate(prompts):
-            p = samples.get((step, idx))
-            if p is None:
-                continue
-            try:
-                with Image.open(p) as im:
-                    thumb = ImageOps.contain(im.convert("RGB"), (cell_w, cell_h))
-                grid.paste(thumb, (label_w + pad + c * (cell_w + pad), y))
-            except Exception:
-                continue
-    out = run_dir / "checkpoint_grid.png"
-    grid.save(out)
+    saved = lambda step: bool(name) and (run_dir / f"{name}-step{step:08d}.safetensors").exists()
+    out = render_grid([(f"step {step}", "LoRA saved" if saved(step) else "") for step in steps],
+                      [f"prompt {idx + 1}" for idx in prompts],
+                      lambda r, c: samples.get((steps[r], prompts[c])), run_dir / "checkpoint_grid.png")
     return out, f"🧮 Checkpoint grid: {len(steps)} step(s) × {len(prompts)} prompt(s) → {out}"
 
 
@@ -2944,6 +2918,390 @@ def make_checkpoint_grid(trigger_word):
         path, msg = None, f"❌ Could not build the grid: {e}"
     console.append(msg)
     return (str(path) if path else gr.skip()), console.text()
+
+
+# ==========================================
+# PREVIEW GRID FROM A RUN'S SAVED LORAS
+# "Generate new grid" renders the prompts that are in the page now with every LoRA a run has saved, and lays the images
+# out as LoRAs × prompts. sd-scripts' own generation scripts do the rendering: they merge the LoRA into the model while
+# loading it, so each LoRA is one run of the script, with all prompts in one prompt file. Everything a grid is made of
+# goes to <run>/preview_grids/<YYYYmmdd_HHMMSS>/: the prompt file, the full-size images per LoRA, the log, grid.png.
+# ==========================================
+ANIMA_INFER_SCRIPT = TRAIN_DIR / "anima_minimal_inference.py"
+MOSS_INFER_SCRIPT = TRAIN_DIR / "moss_image_minimal_inference.py"
+# The previews made during Anima training use a flow shift of 3 (library/anima_train_utils.py); the generation
+# script's own default is 5. MOSS-Image uses 5 in both places.
+ANIMA_PREVIEW_FLOW_SHIFT = 3.0
+PREVIEW_GRID_MAX_LORAS = 40
+STEP_LORA_RE = re.compile(r"-step(\d{8})(-final)?\.safetensors$")   # "-final": an earlier final LoRA, kept by Train More
+
+
+class PreviewGridState:
+    """What the page needs to know about grid generation: the newest grid image, and the process to stop."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.version = 0
+        self.path: str | None = None
+        self.stop_requested = False
+        self.proc: subprocess.Popen | None = None
+
+    def publish(self, path: Path) -> None:
+        with self._lock:
+            self.path, self.version = str(path), self.version + 1
+
+    def snapshot(self) -> Tuple[int, str | None]:
+        with self._lock:
+            return self.version, self.path
+
+    def begin(self) -> None:
+        with self._lock:
+            self.stop_requested, self.proc = False, None
+
+    def set_proc(self, proc) -> None:
+        with self._lock:
+            self.proc = proc
+
+    def request_stop(self):
+        with self._lock:
+            self.stop_requested = True
+            return self.proc
+
+    def stopping(self) -> bool:
+        with self._lock:
+            return self.stop_requested
+
+
+preview_grid_state = PreviewGridState()
+
+
+def preview_script_for(model_family: str) -> Path:
+    return MOSS_INFER_SCRIPT if model_family == MODEL_MOSS else ANIMA_INFER_SCRIPT
+
+
+def run_training_config(run_dir: Path) -> dict | None:
+    try:
+        return toml.load(str(sorted((Path(run_dir) / "configs").glob("*_training.toml"))[0]))
+    except Exception:
+        return None
+
+
+def run_loras(run_dir: Path, cfg: dict) -> List[Tuple[str, str, Path]]:
+    """(folder name, label, file) for every LoRA a run has saved, in training order: step checkpoints, then the final one."""
+    run_dir, name = Path(run_dir), str(cfg.get("output_name") or "")
+    if not name:
+        return []
+    final = run_dir / f"{name}.safetensors"
+    try:
+        total = int(cfg.get("max_train_steps") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    steps: dict = {}
+    for f in run_dir.glob(f"{glob.escape(name)}-step*.safetensors"):
+        m = STEP_LORA_RE.search(f.name)
+        if m and f.name == f"{name}-step{m.group(1)}{m.group(2) or ''}.safetensors":
+            # A checkpoint saved on a run's last step holds the same weights as that run's final LoRA, which the
+            # trainer saves right after it without training in between: one image of such a pair is enough.
+            if int(m.group(1)) not in steps or not m.group(2):
+                steps[int(m.group(1))] = f
+    loras = []
+    for step, f in sorted(steps.items()):
+        if final.is_file() and total and step == total:
+            continue
+        loras.append((f"step{step:08d}", f"step {step}", f))
+    if final.is_file():
+        loras.append(("final", f"step {total} (final)" if total else "final", final))
+    return loras
+
+
+def build_preview_command(model_family: str, cfg: dict, lora: Path, prompts_file: Path, save_dir: Path) -> List[str]:
+    """One run of sd-scripts' generation script: this LoRA merged into the run's own model, every prompt of the file."""
+    cmd = [str(PORTABLE_PYTHON.resolve()), preview_script_for(model_family).resolve().as_posix(),
+           "--dit", str(cfg["pretrained_model_name_or_path"]), "--vae", str(cfg["vae"]),
+           "--text_encoder", str(cfg["text_encoder" if model_family == MODEL_MOSS else "qwen3"]),
+           "--lora_weight", Path(lora).resolve().as_posix(),
+           "--from_file", Path(prompts_file).resolve().as_posix(),
+           "--save_path", Path(save_dir).resolve().as_posix()]
+    if model_family == MODEL_MOSS:
+        # The memory options the run trained with, so that what fitted then fits now.
+        if cfg.get("convrot_int8"):
+            cmd.append("--convrot_int8")
+        if cfg.get("convrot_int8_text_encoder"):
+            cmd.append("--convrot_int8_text_encoder")
+        if int(cfg.get("blocks_to_swap") or 0) > 0:
+            cmd += ["--blocks_to_swap", str(int(cfg["blocks_to_swap"]))]
+        if int(cfg.get("text_encoder_blocks_to_swap") or 0) > 0:
+            # The text encoder didn't fit on the GPU for caching. The generation script can't stream its layers, so it
+            # encodes the prompts on the CPU instead: slower, but it's a handful of prompts.
+            cmd.append("--text_encoder_cpu")
+        if cfg.get("tokenizer_cache_dir"):
+            cmd += ["--tokenizer_cache_dir", str(cfg["tokenizer_cache_dir"])]
+    else:
+        cmd += ["--flow_shift", str(ANIMA_PREVIEW_FLOW_SHIFT)]
+        if cfg.get("vae_chunk_size"):
+            cmd += ["--vae_chunk_size", str(int(cfg["vae_chunk_size"]))]
+        if cfg.get("vae_disable_cache"):
+            cmd.append("--vae_disable_cache")
+    return cmd
+
+
+def kill_process_tree(proc) -> None:
+    try:
+        parent = psutil.Process(proc.pid)
+        family = parent.children(recursive=True) + [parent]
+    except psutil.NoSuchProcess:
+        return
+    for p in family:
+        try: p.terminate()
+        except psutil.NoSuchProcess: pass
+    _, alive = psutil.wait_procs(family, timeout=3)
+    for p in alive:
+        try: p.kill()
+        except psutil.NoSuchProcess: pass
+
+
+def run_preview_process(cmd: List[str], log_path: Path) -> int | None:
+    """Run one generation process to its end, copying its output to the log file and the console.
+    Returns its exit code, or None if it was stopped. Output goes through a file, as with the trainer: a pipe
+    that nobody reads any more (the app was closed) would leave the process hanging on a full buffer."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    offset = log_path.stat().st_size if log_path.exists() else 0
+    env = dict(build_train_env(), PYTHONUNBUFFERED="1")
+    with open(log_path, "ab") as handle:
+        proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                cwd=str(TRAIN_DIR.resolve()), env=env, **DETACH_KWARGS)
+    preview_grid_state.set_proc(proc)
+    stopped = False
+
+    def chunks():
+        nonlocal stopped
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            while True:
+                data = f.read(65536)
+                if data:
+                    yield data
+                    continue
+                if proc.poll() is not None:
+                    rest = f.read()
+                    if rest:
+                        yield rest
+                    return
+                if preview_grid_state.stopping() and not stopped:
+                    stopped = True
+                    kill_process_tree(proc)
+                time.sleep(0.25)
+
+    try:
+        for line in iter_log_lines(chunks()):
+            if line:
+                console.add_process_line(line)
+    finally:
+        if proc.poll() is None:      # the tool thread is going down with an error: don't leave the model in VRAM
+            kill_process_tree(proc)
+        preview_grid_state.set_proc(None)
+    return None if (stopped or preview_grid_state.stopping()) else proc.returncode
+
+
+def render_grid(rows: List[Tuple[str, str]], columns: List[str], cell, out: Path, cell_w: int = 256,
+                footer: List[str] | None = None) -> Path:
+    """Draw a grid image: one row per (label, note), one column per header, `cell(row, column)` -> image path or None."""
+    from PIL import ImageDraw, ImageFont
+    aspect = 1.0
+    for r in range(len(rows)):
+        first = next((cell(r, c) for c in range(len(columns)) if cell(r, c) is not None), None)
+        if first is not None:
+            with Image.open(first) as im:
+                aspect = im.height / im.width
+            break
+    cell_h = max(64, int(cell_w * aspect))
+    label_w, header_h, pad, line_h = 150, 32, 6, 20
+    footer = list(footer or [])
+    W = label_w + len(columns) * (cell_w + pad) + pad
+    H = header_h + len(rows) * (cell_h + pad) + pad + (len(footer) * line_h + pad if footer else 0)
+    grid = Image.new("RGB", (W, H), (24, 26, 33))
+    draw = ImageDraw.Draw(grid)
+    try:
+        font, small_font = ImageFont.load_default(size=18), ImageFont.load_default(size=13)
+    except TypeError:  # Pillow < 10.1
+        font = small_font = ImageFont.load_default()
+    for c, header in enumerate(columns):
+        draw.text((label_w + pad + c * (cell_w + pad), 8), header, fill=(220, 220, 230), font=font)
+    for r, (label, note) in enumerate(rows):
+        y = header_h + pad + r * (cell_h + pad)
+        draw.text((10, y + 6), label, fill=(235, 235, 245), font=font)
+        if note:
+            draw.text((10, y + 30), note, fill=(158, 206, 106), font=small_font)
+        for c in range(len(columns)):
+            p = cell(r, c)
+            if p is None:
+                continue
+            try:
+                with Image.open(p) as im:
+                    thumb = ImageOps.contain(im.convert("RGB"), (cell_w, cell_h))
+                grid.paste(thumb, (label_w + pad + c * (cell_w + pad), y))
+            except Exception:
+                continue
+    y = header_h + pad + len(rows) * (cell_h + pad)
+    for i, text in enumerate(footer):
+        draw.text((10, y + i * line_h), text, fill=(170, 175, 190), font=small_font)
+    grid.save(out)
+    return out
+
+
+def preview_grid_footer(prompt_lines: List[str], width_chars: int) -> List[str]:
+    """What the columns are: each prompt (cut to the grid's width) and the settings every image shares."""
+    lines = []
+    for i, line in enumerate(prompt_lines):
+        text = f"prompt {i + 1}: {line.split(' --')[0].strip()}"
+        lines.append(text if len(text) <= width_chars else text[:max(1, width_chars - 1)] + "…")
+    return lines
+
+
+def generate_preview_grid(run_dir: Path, model_family: str, cfg: dict, loras: List[Tuple[str, str, Path]],
+                          prompts_file: Path, out_dir: Path, settings_note: str) -> Generator[str, None, None]:
+    prompt_lines = [l.strip() for l in Path(prompts_file).read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    log_path = out_dir / "generate.log"
+    cell_w = 384
+    columns = [f"prompt {i + 1}" for i in range(len(prompt_lines))]
+    grid_w_chars = max(40, (150 + len(columns) * (cell_w + 6)) // 8)
+    footer = preview_grid_footer(prompt_lines, grid_w_chars) + [settings_note.replace("×", "x")]   # the built-in font has no ×
+    rows: List[Tuple[str, str]] = []
+    images: List[List[Path]] = []
+    partials: List[Path] = []
+    failed = 0
+    started = time.time()
+    for i, (folder, label, lora) in enumerate(loras, 1):
+        if preview_grid_state.stopping():
+            break
+        save_dir = out_dir / folder
+        console.append(f"🎨 [{i}/{len(loras)}] {label}: {len(prompt_lines)} image(s) with {lora.name}")
+        code = run_preview_process(build_preview_command(model_family, cfg, lora, prompts_file, save_dir), log_path)
+        if code is None:
+            break
+        # The script names each image <time, to the millisecond>_<seed>.png and saves them in the order of the prompt file.
+        made = sorted(save_dir.glob("*.png")) if save_dir.is_dir() else []
+        if code != 0 or len(made) != len(prompt_lines):
+            failed += 1
+            reason = f"the generation script ended with exit code {code}" if code != 0 else \
+                f"it saved {len(made)} image(s) for {len(prompt_lines)} prompt(s), so they can't be matched to their prompts"
+            console.append(f"❌ {label}: no row in the grid, {reason}. Its full output is in {log_path}")
+            if not rows:
+                # Nothing has worked yet: the models, the VRAM or the settings are the problem, and every other LoRA
+                # would spend the same minutes failing the same way.
+                console.append("🛑 The first LoRA failed, so the others were not tried.")
+                break
+            continue
+        rows.append((label.replace(" (final)", ""), "final LoRA" if folder == "final" else ""))
+        images.append(made)
+        partial = out_dir / f"grid_{len(rows):02d}.png"
+        render_grid(rows, columns, lambda r, c: images[r][c], partial, cell_w=cell_w, footer=footer)
+        preview_grid_state.publish(partial)
+        partials.append(partial)
+        for old in partials[:-2]:      # the page may still be loading the one before this
+            old.unlink(missing_ok=True)
+        del partials[:-2]
+        yield label
+    took = time.time() - started
+    stopped = preview_grid_state.stopping()
+    if rows:
+        final_grid = out_dir / "grid.png"
+        render_grid(rows, columns, lambda r, c: images[r][c], final_grid, cell_w=cell_w, footer=footer)
+        preview_grid_state.publish(final_grid)
+        for old in partials:
+            old.unlink(missing_ok=True)
+        state = "stopped early: " if stopped else ""
+        duration = f"{took / 60:.1f} min" if took >= 90 else f"{took:.0f} s"
+        console.append(f"🧮 Preview grid {state}{len(rows)} LoRA(s) × {len(columns)} prompt(s) in {duration} → {final_grid}"
+                       + (f" ({failed} LoRA(s) failed)" if failed else ""))
+        console.append(f"   Full-size images: {out_dir}")
+    elif stopped:
+        console.append("🛑 Grid generation stopped before the first LoRA finished.")
+    yield "done"
+
+
+def whole_number(value, default: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def start_preview_grid(trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, moss_neg="", moss_s_steps_gen=50, moss_s_cfg=3.0):
+    """Button: render the page's prompts with every LoRA the keyword's run has saved, as a background job."""
+    def say(msg):
+        console.append(msg)
+        return console.text()
+
+    if training_manager.is_running():
+        return say("⚠️ Training is using the GPU. Let it finish or 💾 Halt & Save it, then generate the grid.")
+    busy = tool_runner.busy()
+    if busy:
+        return say(f"⚠️ {busy} is still running; wait for it to finish.")
+    run_dir = run_dir_for_keyword(trigger_word)
+    if run_dir is None:
+        return say(f"ℹ️ No runs for '{project_folder_name(trigger_word)}' yet.")
+    cfg = run_training_config(run_dir)
+    if cfg is None:
+        return say(f"❌ {run_dir} has no training config to read the run's models from.")
+    model_family = run_model_family(run_dir, cfg)
+    loras = run_loras(run_dir, cfg)
+    if not loras:
+        return say(f"ℹ️ {run_dir.parent.name}/{run_dir.name} hasn't saved a LoRA yet.")
+    script = preview_script_for(model_family)
+    if not script.is_file():
+        return say(f"❌ sd-scripts' generation script is missing: {script}")
+    missing = [str(cfg.get(k)) for k in model_file_keys(model_family) if not cfg.get(k) or not Path(str(cfg[k])).exists()]
+    if missing:
+        return say("❌ The models this run was trained on are no longer where they were: " + ", ".join(missing))
+    if not torch.cuda.is_available():
+        return say("❌ PyTorch can't see an NVIDIA GPU, which generating images needs.")
+
+    is_moss = model_family == MODEL_MOSS
+    multiple = 16 if is_moss else 32          # what each generation script accepts
+    width, height = whole_number(w, 1024), whole_number(h, 1024)
+    fitted = [max(256, v - v % multiple) for v in (width, height)]
+    steps = max(1, whole_number(moss_s_steps_gen if is_moss else s_steps_gen, 50 if is_moss else 30))
+    try:
+        cfg_scale = float(moss_s_cfg if is_moss else s_cfg)
+    except (TypeError, ValueError):
+        cfg_scale = 3.0 if is_moss else 4.0
+    seed = whole_number(s_seed, 42)
+    negative = moss_neg if is_moss else neg
+
+    if len(loras) > PREVIEW_GRID_MAX_LORAS:
+        console.append(f"ℹ️ {len(loras)} LoRAs saved: the grid uses the newest {PREVIEW_GRID_MAX_LORAS}.")
+        loras = loras[-PREVIEW_GRID_MAX_LORAS:]
+    out_dir = new_run_dir(run_dir / "preview_grids")     # <time>, or <time>_2 for a second grid within the same second
+    out_dir.mkdir(parents=True)
+    prompts_file = create_sample_prompts(str(cfg.get("output_name") or "grid"), trigger_word or "", pos, negative, fitted[0], fitted[1],
+                                         steps, cfg_scale, seed, out_dir, model_family=model_family)
+    n_prompts = len([l for l in Path(prompts_file).read_text(encoding="utf-8").splitlines() if l.strip()])
+    settings_note = f"{model_family} · {fitted[0]}×{fitted[1]} · {steps} steps · CFG {cfg_scale:g} · seed {seed}"
+
+    preview_grid_state.begin()
+    refused = tool_runner.start(PREVIEW_GRID_TOOL, generate_preview_grid, run_dir, model_family, cfg, loras, Path(prompts_file),
+                                out_dir, settings_note)
+    if refused:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return say(refused)
+    console.append(f"🎨 Generating a preview grid for {run_dir.parent.name}/{run_dir.name}: {len(loras)} LoRA(s) × {n_prompts} prompt(s), "
+                   f"{settings_note}")
+    if fitted != [width, height]:
+        console.append(f"   Size {width}×{height} isn't a multiple of {multiple} on both sides, which {model_family} generation needs: using {fitted[0]}×{fitted[1]}.")
+    console.append("   Each LoRA is one load of the model, then its images. The grid in the Checkpoint Grid tab grows row by row; ⏹ Stop ends it.")
+    return console.text()
+
+
+def stop_preview_grid():
+    if tool_runner.busy() != PREVIEW_GRID_TOOL:
+        console.append("ℹ️ No preview grid is being generated.")
+        return console.text()
+    proc = preview_grid_state.request_stop()
+    console.append("🛑 Stopping grid generation… (the rows already made are kept)")
+    if proc is not None:
+        kill_process_tree(proc)
+    return console.text()
 
 
 def loss_frame(points: List[Tuple[int, float]], max_points: int = 600) -> pd.DataFrame:
@@ -3475,14 +3833,18 @@ def poll_ui(seen):
     pause_label = "▶ Continue" if snap["state"] == "paused" else "⏸ Pause"
 
     loss_version, losses = training_manager.loss_snapshot()
+    grid_version, grid_path = preview_grid_state.snapshot()
 
     log_out = text if seen.get("log") != version else gr.skip()
     gallery_out = images if seen.get("gallery") != gallery_sig else gr.skip()
     status_out = status if seen.get("status") != status else gr.skip()
     pause_out = gr.update(value=pause_label) if seen.get("pause") != pause_label else gr.skip()
     loss_out = loss_frame(losses) if seen.get("loss") != loss_version else gr.skip()
-    return log_out, gallery_out, status_out, pause_out, loss_out, {"log": version, "gallery": gallery_sig, "status": status,
-                                                                   "pause": pause_label, "loss": loss_version}
+    # A grid being generated grows row by row; a tab opened later gets the newest one made since the app started.
+    grid_out = grid_path if grid_path and seen.get("grid") != grid_version and Path(grid_path).exists() else gr.skip()
+    return log_out, gallery_out, status_out, pause_out, loss_out, grid_out, {"log": version, "gallery": gallery_sig, "status": status,
+                                                                             "pause": pause_label, "loss": loss_version,
+                                                                             "grid": grid_version}
 
 def handle_optimizer_change(opt, current_lr, saved_adam_lr):
     if opt == "Prodigy": return "1.0", current_lr
@@ -3641,7 +4003,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
                     preview_gallery = gr.Gallery(label="Previews", columns=2, rows=2, height=GALLERY_HEIGHT, object_fit="contain")
                 with gr.Tab("Checkpoint Grid"):
                     grid_btn = gr.Button("🧮 Build grid for this keyword's run (steps × prompts)", variant="secondary")
-                    grid_image = gr.Image(label="Checkpoint Grid", type="filepath", height=GALLERY_HEIGHT - 50, interactive=False)
+                    with gr.Row():
+                        gen_grid_btn = gr.Button("🎨 Generate new grid: the prompts below × every saved LoRA", variant="secondary", scale=4)
+                        stop_grid_btn = gr.Button("⏹ Stop", variant="secondary", scale=1, min_width=80)
+                    grid_image = gr.Image(label="Checkpoint Grid", type="filepath", height=GALLERY_HEIGHT - 100, interactive=False)
                 with gr.Tab("Loss"):
                     loss_plot = gr.LinePlot(value=loss_frame([]), x="step", y="avg_loss", title="Moving-average training loss",
                                             x_title="step", y_title="avg loss", height=GALLERY_HEIGHT - 40)
@@ -3696,7 +4061,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     # the button handlers, so a refreshed (or newly opened) tab picks up whatever is running.
     poll_seen = gr.State(value=None)
     poll_timer = gr.Timer(POLL_INTERVAL)
-    poll_outputs = [output_log, preview_gallery, status_md, pause_btn, loss_plot, poll_seen]
+    poll_outputs = [output_log, preview_gallery, status_md, pause_btn, loss_plot, grid_image, poll_seen]
     ui.load(fn=poll_ui, inputs=[poll_seen], outputs=poll_outputs)
     poll_timer.tick(fn=poll_ui, inputs=[poll_seen], outputs=poll_outputs, show_progress="hidden", concurrency_limit=None)
 
@@ -3722,6 +4087,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     extend_btn.click(fn=extend_training, inputs=[trigger_word, steps_input], outputs=output_log)
     folder_btn.click(fn=open_output_folder, inputs=[trigger_word], outputs=output_log)
     grid_btn.click(fn=make_checkpoint_grid, inputs=[trigger_word], outputs=[grid_image, output_log])
+    gen_grid_btn.click(fn=start_preview_grid, outputs=[output_log],
+                       inputs=[trigger_word, pos_prompt, neg_prompt, width_input, height_input, sample_steps_gen_input, sample_cfg_input,
+                               sample_seed_input, moss_neg_prompt, moss_sample_steps_input, moss_sample_cfg_input])
+    stop_grid_btn.click(fn=stop_preview_grid, outputs=[output_log])
 
 if __name__ == "__main__":
      # allowed_paths: previews and the checkpoint grid live under training/output; without this Gradio refuses

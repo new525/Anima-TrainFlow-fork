@@ -6,14 +6,14 @@ This is a fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/A
 
 `Raw Images` ➔ `Smart Resize & Crop` ➔ `Auto-Tag` ➔ `Inspect` ➔ `Train` ➔ `Compare Checkpoints` ➔ `Ready LoRA`
 
-> **Current version: 1.17** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
+> **Current version: 1.18** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
 > Fork versions are numbered independently of upstream. Fork 1.1 was built on upstream's v1.1.0 code.
 
 ---
 
 ## How this fork differs from upstream
 
-| | Upstream (v1.1.0) | This fork (1.17) |
+| | Upstream (v1.1.0) | This fork (1.18) |
 |---|---|---|
 | **Models** | Anima 2B | Anima 2B and MOSS-Image |
 | **Refreshing the page during training** | The trainer hangs on a full output pipe, keeping its VRAM, and Stop can no longer reach it | Training carries on; any tab shows the live run |
@@ -23,7 +23,7 @@ This is a fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/A
 | **Network alpha** | Fixed to the rank | Settable (default: same as rank) |
 | **Low VRAM** | No block swapping | Block Swap slider (up to 26 of 28 DiT blocks in system RAM) |
 | **Output folders** | One folder per keyword, shared by every run (earlier checkpoints overwritten); keywords with no Latin letters or digits all go to `untitled` | One folder per run: `output/<keyword>/<date_time>/`; any keyword |
-| **Picking a checkpoint** | One preview prompt, unlabelled gallery | Several prompts, step × prompt grid, live loss chart, labelled previews |
+| **Picking a checkpoint** | One preview prompt, unlabelled gallery | Several prompts, step × prompt grid, a new grid of any prompts rendered with every saved LoRA, live loss chart, labelled previews |
 | **Duplicate images** | Not checked | Identical files and re-saved, resized or mirrored copies found during bucketing and set aside, keeping the largest |
 | **Re-running bucketing with new sizes** | Can overwrite your original images with crops | Non-destructive; originals are never touched |
 | **Phone photos** | Bucket chosen from unrotated size: cropped the wrong way | Rotated upright first |
@@ -96,7 +96,7 @@ Run **`start_trainer.bat`**; the UI opens in your browser. Pick the model under 
   * **1.4** adds `pillow-jxl-plugin` for JPEG XL and `pillow-heif` for HEIC.
   * **1.5** through **1.13** add no dependencies. (1.9 lists `pandas` and `psutil` explicitly, but they were already installed.)
   * **1.14** replaces the bundled sd-scripts with v0.13.1, which needs newer `transformers`, `diffusers`, `accelerate`, `safetensors` and `huggingface-hub`. **Re-run `Install_Requirements.bat`**; training won't start on the old packages.
-  * **1.15**, **1.16** and **1.17** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
+  * **1.15** to **1.18** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
   * **If you installed Triton on a card older than the RTX 30 series** and stay on 1.16 or older, remove it, or MOSS-Image training stops at its first step: `python_embeded\python.exe -m pip uninstall -y triton-windows`. From 1.17 on it is left unused on such a card.
 
 ---
@@ -259,6 +259,12 @@ More options:
 ### Choose the best checkpoint
 * **Preview Prompts:** write one prompt per line. Each is rendered at every preview step, with the trigger word added.
 * **Checkpoint Grid** tab: one image of every step × prompt, with steps that saved a LoRA marked.
+* **🎨 Generate new grid** (same tab): renders the prompts that are in *Preview Prompts* now with every LoRA the keyword's newest run has saved, and lays them out as LoRAs × prompts. Use it to try prompts you didn't think of before training, on a finished or halted run.
+  * It uses the page's current negative prompt, size, steps, CFG and seed, and the models the run was trained on. Every image of a grid shares the seed, so the rows differ only by LoRA.
+  * Training must not be running: both need the GPU. While a grid is being generated, training can't start; **⏹ Stop** ends it and keeps the finished rows.
+  * The grid grows row by row in the tab. Each LoRA is one load of the model followed by its images, so a grid takes about (model load + prompts × time per image) × number of LoRAs. For MOSS-Image that load includes the text encoder every time, and is slow.
+  * The grid shows the newest 40 LoRAs at most. Sizes are rounded down to a multiple of 32 (Anima) or 16 (MOSS-Image), which the generation scripts require.
+  * Images come from sd-scripts' own generation scripts (`anima_minimal_inference.py`, `moss_image_minimal_inference.py`). They are not pixel-identical to the previews made during training, which use a different code path for the starting noise.
 * **Loss** tab: the moving-average loss over the run.
 
 ### Where things go
@@ -269,6 +275,8 @@ training/output/<keyword>/<YYYYmmdd_HHMMSS>/   one folder per run
 ├── <keyword>-step00000300-state/              resume points
 ├── sample/                                    previews
 ├── checkpoint_grid.png
+├── preview_grids/<YYYYmmdd_HHMMSS>/           one folder per generated grid: grid.png, the prompt file, the log,
+│   └── step00000300/  final/                  and the full-size images of each LoRA
 ├── configs/  logs/  run.json
 ```
 
@@ -283,6 +291,7 @@ training/output/<keyword>/<YYYYmmdd_HHMMSS>/   one folder per run
   * **A real MOSS-Image training run.** Nothing in 1.14 has been run on a GPU: not loading the models, not the INT8 kernels, not the memory figures above, not a finished LoRA.
   * **Anima on the updated sd-scripts (v0.13.1) on a real GPU.** 1.14 replaces the trainer under Anima too. Keep your 1.13 folder until a 1.14 Anima run has worked for you.
   * `Install_Triton_for_MOSS.bat` on Windows, and Triton with the bundled embedded Python.
+  * **🎨 Generate new grid with the real models.** The commands and prompt files it writes are read by sd-scripts' real generation scripts in the tests, and the whole flow runs with a stand-in for them, but no image has been generated on a GPU with it.
   * RTX 20-series cards: speed of bf16 mixed precision and of the INT8 kernels. sd-scripts publishes no measurements for them.
   * On a real GPU: halt/resume through the bundled trainer (including the 1.9 fix for resuming with gradient accumulation), and block swap's VRAM savings.
   * On Windows: training surviving a closed console window.
@@ -291,7 +300,7 @@ training/output/<keyword>/<YYYYmmdd_HHMMSS>/   one folder per run
 See *Known limitations* in [CHANGELOG.md](CHANGELOG.md), and please open an issue if something misbehaves.
 
 ## Technical details
-* **Core:** kohya-ss `sd-scripts` v0.13.1 with this fork's patches, each marked `[TrainFlow]` in the source: a halt-request hook, resuming with gradient accumulation fixed (the step count, and the epoch it resumes in), Halt & Save resume points removed once they're superseded, cached Anima captions and cached latents of both models encoded again when the caption or image changed, and caches kept in `cache_text_encoder/` and `latent_cache/`. `anima_train_network.py` trains Anima and `moss_image_train_network.py` MOSS-Image; both run the same patched `train_network.py`.
+* **Core:** kohya-ss `sd-scripts` v0.13.1 with this fork's patches, each marked `[TrainFlow]` in the source: a halt-request hook, resuming with gradient accumulation fixed (the step count, and the epoch it resumes in), Halt & Save resume points removed once they're superseded, cached Anima captions and cached latents of both models encoded again when the caption or image changed, caches kept in `cache_text_encoder/` and `latent_cache/`, Triton's INT8 kernels left unused on GPUs older than the RTX 30 series, and the two generation scripts the preview grid runs (`*_minimal_inference.py`) made to start under the bundled Python. `anima_train_network.py` trains Anima and `moss_image_train_network.py` MOSS-Image; both run the same patched `train_network.py`.
 * **UI:** Gradio 6.17.3, kept at that version because of the tab-switching freeze fixed in 1.2.1. The trainer runs as a separate process launched with `accelerate launch`, and the UI follows its log file.
 * **Defaults:** BF16, latent and text-encoder caching, and the Prodigy optimizer with a constant learning rate; AdamW uses a cosine schedule.
 * **MOSS-Image datasets** are sd-scripts metadata datasets: the app writes the captions of a run into a JSON file, which is how one image can carry two captions.
