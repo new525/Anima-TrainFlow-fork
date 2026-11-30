@@ -33,7 +33,8 @@ shutil.rmtree(WORK, ignore_errors=True)
 for d in (M, TREE / "training" / "sd-scripts", DS):
     d.mkdir(parents=True)
 shutil.copy(APP_SRC, TREE / "app.py")
-shutil.copy(APP_SRC.parent / "embedded_tags.py", TREE / "embedded_tags.py")
+for module in ("embedded_tags.py", "caption_files.py", "taggers.py"):
+    shutil.copy(APP_SRC.parent / module, TREE / module)
 for f in ("dit", "qwen", "vae"):
     (M / f"{f}.safetensors").touch()
 for i in range(3):
@@ -64,7 +65,7 @@ def kill_server():
     server.kill(); server.wait()   # like the console window being closed / the app crashing
 
 
-NL, TAGS, BOTH = "Natural language (.toriigate.txt)", "Tags (.txt)", "Both (one picked at random each step)"
+NL, TAGS, BOTH = ["ToriiGate (.toriigate.txt)"], ["Tags (.txt)"], ["ToriiGate (.toriigate.txt)", "Tags (.txt)"]   # Caption Source ticks
 MM = M / "moss_image"
 
 
@@ -261,7 +262,7 @@ try:
     check("MOSS: previews use MOSS-Image's own settings and no negative prompt when it's empty",
           prompt_lines == ["a portrait of mk --w 1024 --h 1024 --l 3.0 --s 50 --d 42", "mk, standing in the rain --w 1024 --h 1024 --l 3.0 --s 50 --d 42"], prompt_lines)
     info = json.loads((run_m / "run.json").read_text(encoding="utf-8"))
-    check("MOSS: run.json records the model and caption source", info.get("model_family") == "MOSS-Image" and info.get("caption_source") == BOTH, info)
+    check("MOSS: run.json records the model and caption source", info.get("model_family") == "MOSS-Image" and info.get("caption_source") == ["toriigate", "tags"], info)
     p = poll(call)
     check("MOSS: status follows the run", "Training" in p[2] and "mk/" in p[2], p[2])
     call("halt_training", [])
@@ -310,7 +311,7 @@ try:
     _, out = call("start_training", args(steps=100, kw="kw3"))
     check("training refused while bucketing works on its dataset", "still running on this dataset" in out[0].splitlines()[-1]
           and not (OUT / "kw3").exists(), out[0].splitlines()[-1])
-    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True])[1][0].splitlines()[-1]
+    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True, "wd"])[1][0].splitlines()[-1]
     check("second tool refused while one runs", "still running" in second, second)
     for _ in range(60):
         time.sleep(0.5); p = poll(call)

@@ -1,19 +1,34 @@
-"""ToriiGate 0.5 captioner: natural-language captions for a folder of images.
+"""Captioner: captions for a folder of images, from the model you choose. Each model writes to its own file next to
+the image, so several can be kept side by side; the tag captions (<name>.txt) are never touched.
 
-The model (Minthy/ToriiGate-0.5, a Qwen3.5-4B fine-tune for anime art, MIT) runs in llama.cpp's llama-server from a
-GGUF build. Prompts come from the model's own scripts/prompts.py (bundled unmodified as prompts.py), and requests
+  toriigate   <name>.toriigate.txt    ToriiGate 0.5 (Minthy/ToriiGate-0.5, a Qwen3.5-4B fine-tune for anime art, MIT)
+  joycaption  <name>.joycaption.txt   JoyCaption Beta One (fancyfeast, Llama 3.1 8B + SigLIP2; photos and art alike)
+  gemma4      <name>.gemma4.txt       Gemma 4 E4B (Google, Apache-2.0; a general model that follows your instructions)
+  wd          <name>.wd.txt           WD EVA02-Large tagger v3 (SmilingWolf; Danbooru tags, general + character)
+  kagami      <name>.kagami.txt       Kagami-24k tagger (Redstonexs; Danbooru tags, general only)
+
+The first three are vision-language models and run in llama.cpp's llama-server from GGUF builds; the two taggers
+run in onnxruntime through TrainFlow's taggers.py, from the same files the trainer's Auto-Caption uses.
+
+ToriiGate: prompts come from the model's own scripts/prompts.py (bundled unmodified as prompts.py), and requests
 follow its reference script (scripts/caption_distributed.py): image scaled to at most 1 megapixel and sent as JPEG
-quality 95, the image before the text, temperature 0.5, up to 2048 new tokens.
+quality 95, the image before the text, temperature 0.5, up to 2048 new tokens. Booru tags and character names are
+given to the model as grounding, which its card recommends for correct names: from tags embedded by Grabber
+(character:/artist:/copyright: namespaces tell which is which), otherwise from the image's tag caption (.txt),
+and/or names you type in.
 
-Booru tags and character names are given to the model as grounding, which its card recommends for correct names:
-from tags embedded by Grabber (character:/artist:/copyright: namespaces tell which is which), otherwise from the
-image's tag caption (.txt), and/or names you type in. Captions are written next to each image as
-<name>.toriigate.txt; the tag captions (.txt) are never touched.
+JoyCaption: the prompts are the ones its author lists (joycaption_prompts.py, copied unchanged), with the model
+card's system prompt, temperature 0.6, top-p 0.9 and 512 new tokens. Its card says it "is not a general instruction
+follower", so tags are not sent to it; one known character name is, through its own "refer to them as" instruction.
+
+Gemma 4: a general model with no captioning prompt of its own. The prompts here are TrainFlow's (GEMMA_PROMPTS),
+written for training captions; tags and names are passed as hints. Google's recommended sampling is used
+(temperature 1.0, top-p 0.95, top-k 64).
 
 The prompt can be replaced with your own: a template in which {tags} and {characters} stand for the image's tag
-section and character section exactly as prompts.py writes them. The model's own prompt for a format, as a template,
-is default_template(format); filled in, it is byte for byte what prompts.py makes. The system prompt can be replaced
-too. The model card discourages changing the prompts, so check an edit on a few images first.
+section and character section. For ToriiGate those are exactly what prompts.py writes; the model's own prompt for a
+format, as a template, is default_template(format), and filled in it is byte for byte what prompts.py makes. Its
+model card discourages changing the prompts, so check an edit on a few images first.
 
 Command line:  python toriigate_captioner.py <folder> [options]      (python toriigate_captioner.py --help)
 Web UI:        python captioner_ui.py
@@ -33,9 +48,9 @@ import sys
 import threading
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -48,6 +63,7 @@ import httpx  # noqa: E402
 from PIL import Image, ImageOps  # noqa: E402
 
 import prompts as tg  # noqa: E402  (ToriiGate's official prompts, unmodified)
+import joycaption_prompts as joy  # noqa: E402  (JoyCaption's official prompts, unmodified)
 
 try:
     from embedded_tags import KAOMOJIS, NL_CAPTION_SUFFIX, EmbeddedTagIndex, namespaced_tags  # TrainFlow's reader
@@ -58,6 +74,18 @@ except ImportError:  # the captioner copied out of the TrainFlow folder: no embe
 
     def namespaced_tags(items):
         return [("general", t) for t in items]
+# Which file each model writes: TrainFlow's caption_files.py is the list the trainer goes by.
+SUFFIXES = {"toriigate": ".toriigate.txt", "joycaption": ".joycaption.txt", "gemma4": ".gemma4.txt", "wd": ".wd.txt",
+            "kagami": ".kagami.txt"}
+try:
+    import caption_files
+    assert all(caption_files.KIND[k].suffix == v for k, v in SUFFIXES.items()), "caption_files.py disagrees"
+except ImportError:   # the captioner copied out of the TrainFlow folder
+    caption_files = None
+try:
+    import taggers  # TrainFlow's ONNX taggers (WD, Kagami), shared with the trainer's Auto-Caption
+except ImportError:   # copied out of the TrainFlow folder, or onnxruntime/numpy missing: the two taggers can't run
+    taggers = None
 try:
     import pillow_heif
     pillow_heif.register_heif_opener()
@@ -68,19 +96,19 @@ try:
 except ImportError:
     pass
 
-VERSION = "1.1"
+VERSION = "1.2"
 # --- llama.cpp: a pinned release (its flags are what this file uses), Windows CUDA 12.4 build (runs on Turing+)
 LLAMA_CPP_TAG = "b12211"
 LLAMA_CPP_ASSETS = (f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip")
 LLAMA_CPP_URL = "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{asset}"
-# --- model: GGUF build listed on the model card (llama.cpp needs the text model and the vision projector, mmproj)
+# --- ToriiGate: GGUF build listed on the model card (llama.cpp needs the text model and the vision projector, mmproj)
 MODEL_REPO = "SleepVeryHard/ToriiGate-0.5_GGUF"
 MODEL_FILE = "ToriiGate-0.5_Q8_0.gguf"
 MMPROJ_FILE = "mmproj_BF16.gguf"
 HF_URL = "https://huggingface.co"
 RUNTIME = HERE / "runtime"
 MODELS = HERE / "models"
-# --- request settings from the model's reference script
+# --- request settings from ToriiGate's reference script (the image handling is used for every model)
 MAX_PIXELS = 1_000_000
 JPEG_QUALITY = 95
 TEMPERATURE = 0.5
@@ -89,7 +117,7 @@ MAX_TOKENS = 2048
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".avif", ".jxl", ".heic", ".heif", ".hif", ".tif", ".tiff"}
 LOG_NAME = "toriigate_captions.log"
 HINT_PROBE = 20           # images looked at before a run to warn that none of them has tag hints
-FORMATS = list(tg.prompts_b)
+FORMATS = list(tg.prompts_b)             # ToriiGate's
 FORMAT_NOTES = {
     "short": "a few sentences covering the main things — the best fit for training captions",
     "long": "2 to 5 vivid paragraphs (long: with tags it can pass Anima's 512-token caption limit)",
@@ -102,6 +130,94 @@ FORMAT_NOTES = {
     "json_comic": "JSON for comics: frame by frame",
     "md_comic": "markdown for comics: frame by frame (needs names)",
 }
+JOY_FORMAT_NOTES = {
+    "straightforward": "concise and objective: subject and medium first, concrete details, no mood — the best fit for training captions",
+    "descriptive": "a detailed description in a formal tone",
+    "descriptive-casual": "a description in a casual tone (the author calls this one 'a bit weird')",
+    "sd-prompt": "written like a Stable Diffusion prompt: natural language mixed with booru-like tags",
+    "danbooru-tags": "comma-separated Danbooru tags, artist/copyright/character first",
+    "booru-like-tags": "a list of booru-like tags, not limited to real booru tags",
+}
+# Gemma 4 has no captioning prompt of its own: these two are TrainFlow's, written for training captions. {tags} and
+# {characters} are replaced for each image (see generic_sections); a part with nothing to say is left out.
+GEMMA_SYSTEM_PROMPT = ("You write captions for images. The captions train a text-to-image model, so each one describes "
+                       "only what is visible in the image, accurately, in plain English, with no commentary.")
+GEMMA_PROMPTS = {
+    "short": ("Write a caption for this image in 2 to 4 sentences. Start with the main subject. Cover who or what is "
+              "shown, their appearance and clothing, the pose or action, the setting, and the medium or art style. "
+              "State only what you can see. Do not mention what is absent, do not describe the image's quality or "
+              "resolution, and do not begin with phrases like \"This image shows\" or \"The image depicts\". "
+              "Answer with the caption only.\n" + "{tags}{characters}"),
+    "long": ("Write a detailed caption for this image in one or two paragraphs. Start with the main subject. Describe "
+             "each person or character (appearance, clothing, expression, pose, action), how they relate to each other, "
+             "the setting and background, the composition and viewpoint, the lighting and colors, any visible text, "
+             "and the medium or art style. State only what you can see. Do not mention what is absent, do not describe "
+             "the image's quality or resolution, and do not begin with phrases like \"This image shows\" or \"The "
+             "image depicts\". Answer with the caption only.\n" + "{tags}{characters}"),
+}
+GEMMA_FORMAT_NOTES = {"short": "2 to 4 sentences — the best fit for training captions", "long": "one or two detailed paragraphs"}
+TAGGER_FORMAT_NOTES = {"tags": "comma-separated tags, the most confident first; character tags (WD only) lead"}
+
+
+@dataclass(frozen=True)
+class Captioner:
+    """One of the models this tool can caption with."""
+    key: str
+    label: str
+    kind: str                      # "vlm": runs in llama-server · "tagger": runs in onnxruntime through taggers.py
+    formats: Dict[str, str]        # caption format -> one line about it
+    default_format: str
+    repo: str = ""                 # vlm: Hugging Face repo of the GGUF build …
+    model: str = ""                # … its model file …
+    mmproj: str = ""               # … and its vision projector
+    system_prompt: str = ""
+    temperature: float = 0.0
+    max_tokens: int = 0
+    sampling: Dict[str, float] = field(default_factory=dict)   # further request settings the model's makers give
+    tag_hints: bool = False        # the model's own prompt has a place for the image's tags
+    note: str = ""
+
+    @property
+    def suffix(self) -> str:
+        return SUFFIXES[self.key]
+
+
+CAPTIONERS: Dict[str, Captioner] = {c.key: c for c in (
+    Captioner("toriigate", "ToriiGate 0.5 — anime art; uses your tags and character names", "vlm",
+              {k: FORMAT_NOTES.get(k, "") for k in FORMATS}, "short", MODEL_REPO, MODEL_FILE, MMPROJ_FILE,
+              tg.system_prompt, TEMPERATURE, MAX_TOKENS, {}, True,
+              "Qwen3.5-4B fine-tune for anime and booru art. 5.2 GB + 0.7 GB."),
+    Captioner("joycaption", "JoyCaption Beta One — photos and art alike; its own fixed prompts", "vlm",
+              JOY_FORMAT_NOTES, "straightforward", "concedo/llama-joycaption-beta-one-hf-llava-mmproj-gguf",
+              "Llama-Joycaption-Beta-One-Hf-Llava-Q4_K.gguf", "llama-joycaption-beta-one-llava-mmproj-model-f16.gguf",
+              joy.SYSTEM_PROMPT, joy.TEMPERATURE, joy.MAX_TOKENS, {"top_p": joy.TOP_P}, False,
+              "Llama 3.1 8B + SigLIP2. 4.9 GB + 0.9 GB (Q8_0, 8.5 GB, is in the same repo). Tags aren't sent to it."),
+    Captioner("gemma4", "Gemma 4 E4B — general model; follows the prompt you give it", "vlm",
+              GEMMA_FORMAT_NOTES, "short", "ggml-org/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_0.gguf",
+              "mmproj-gemma-4-E4B-it-BF16.gguf", GEMMA_SYSTEM_PROMPT, 1.0, 512, {"top_p": 0.95, "top_k": 64}, True,
+              "Google's Gemma 4 E4B. 4.6 GB + 1.0 GB (Q8_0, 8.0 GB, is in the same repo). The prompts are TrainFlow's."),
+    Captioner("wd", "WD EVA02-Large tagger v3 — Danbooru tags, with character names", "tagger",
+              TAGGER_FORMAT_NOTES, "tags", note="The trainer's tagger. 1.26 GB, shared with the trainer (models/)."),
+    Captioner("kagami", "Kagami-24k tagger — Danbooru tags, 24,000 general tags, no character names", "tagger",
+              TAGGER_FORMAT_NOTES, "tags", note="0.66 GB, shared with the trainer (models/)."),
+)}
+DEFAULT_CAPTIONER = "toriigate"
+
+
+def captioner_of(opts_or_key) -> Captioner:
+    key = opts_or_key if isinstance(opts_or_key, str) else (getattr(opts_or_key, "captioner", "") or DEFAULT_CAPTIONER)
+    if key not in CAPTIONERS:
+        raise CaptionError(f"unknown model '{key}' (choose from: {', '.join(CAPTIONERS)})")
+    return CAPTIONERS[key]
+
+
+def format_of(opts) -> str:
+    """The caption format in use: the one asked for if this model has it, else the model's default (a format saved
+    for another model means nothing to this one)."""
+    spec = captioner_of(opts)
+    return opts.format if opts.format in spec.formats else spec.default_format
+
+
 NAMES_MODES = {
     "known": "use the names given or found in Grabber tags; otherwise don't guess names",
     "recognize": "use the names given or found; otherwise let the model recognise characters",
@@ -126,15 +242,19 @@ class SetupError(RuntimeError):
 
 @dataclass
 class Options:
-    format: str = "short"
+    captioner: str = DEFAULT_CAPTIONER   # see CAPTIONERS
+    format: str = ""              # one of the chosen model's formats; empty or another model's: its default
+    length: str = "any"           # JoyCaption: any / very short / short / medium-length / long / very long / a word count
     names: str = "known"          # see NAMES_MODES
     characters: str = ""          # comma-separated names used for every image (e.g. your trigger word)
     use_tags: bool = True         # give the image's booru tags as grounding
     tag_style: str = "plain"      # plain: "long hair, smile" / booru: "long_hair smile" (both supported by prompts.py)
     include_artists: bool = False
     overwrite: bool = False
-    temperature: float = TEMPERATURE
-    max_tokens: int = MAX_TOKENS
+    temperature: Optional[float] = None   # None: what the model's makers use (ToriiGate 0.5, JoyCaption 0.6, Gemma 4 1.0)
+    max_tokens: Optional[int] = None      # None: the model's (ToriiGate 2048, JoyCaption and Gemma 4 512)
+    general_threshold: Optional[float] = None    # taggers. None: the model's (WD 0.35, Kagami 0.37)
+    character_threshold: Optional[float] = None  # WD only. None: 0.85
     seed: int = -1                # -1: random each time
     timeout: float = 600.0
     prompt: str = ""              # your own prompt template ({tags}, {characters}); empty: the model's own
@@ -146,9 +266,9 @@ class ServerConfig:
     mode: str = "auto"            # auto: download + run llama.cpp / local: run llama_server / external: use url
     llama_server: str = ""
     url: str = ""
-    repo: str = MODEL_REPO
-    model: str = MODEL_FILE       # a file in repo, or a path to a local .gguf
-    mmproj: str = MMPROJ_FILE
+    repo: str = ""                # empty: the chosen model's own repo …
+    model: str = ""               # … model file (a file in repo, or a path to a local .gguf) …
+    mmproj: str = ""              # … and vision projector
     gpu_layers: str = "all"
     ctx: int = 8192
     keep_running: bool = False
@@ -157,8 +277,22 @@ class ServerConfig:
 # ======================================================================================================================
 # Grounding and prompts
 # ======================================================================================================================
-def caption_path(image: Path) -> Path:
-    return image.with_name(image.stem + NL_CAPTION_SUFFIX)
+def caption_path(image: Path, captioner="toriigate") -> Path:
+    """Where a model's caption of an image goes: <name><that model's suffix>."""
+    return image.with_name(image.stem + captioner_of(captioner).suffix)
+
+
+def server_files(cfg: "ServerConfig", spec: Captioner) -> Tuple[str, str, str]:
+    """(repo, model file, projector file) to load: the fields that were filled in, the model's own for the rest."""
+    return (cfg.repo.strip() or spec.repo, cfg.model.strip() or spec.model, cfg.mmproj.strip() or spec.mmproj)
+
+
+def uses_tag_hints(opts: Options) -> bool:
+    """Whether the image's tags go into this run's prompts."""
+    spec = captioner_of(opts)
+    if spec.kind != "vlm" or not opts.use_tags:
+        return False
+    return TAGS_SLOT in opts.prompt if opts.prompt.strip() else spec.tag_hints
 
 
 def list_images(folder: Path) -> List[Path]:
@@ -298,22 +432,68 @@ def hint_report(folder: Path, opts: Options, limit: Optional[int] = None,
 
 def name_settings(item: dict, opts: Options) -> Tuple[bool, bool, str]:
     """(use_names, add_characters, note) for prompts.make_user_query."""
-    names_only = tg.prompts_names_only.get(opts.format, False)
+    fmt = format_of(opts)
+    names_only = tg.prompts_names_only.get(fmt, False)
     has_names = bool(item["characters"])
     if opts.names == "none" and not names_only:
         return False, False, ""
     if has_names:
         return True, True, ("" if opts.names != "none" else
-                            f"'{opts.format}' only works with named characters, so the names are used anyway")
+                            f"'{fmt}' only works with named characters, so the names are used anyway")
     if opts.names == "recognize" or names_only:
         return True, False, ("" if opts.names == "recognize" else
-                             f"'{opts.format}' needs named characters; none known, so the model is asked to recognise them")
+                             f"'{fmt}' needs named characters; none known, so the model is asked to recognise them")
     return False, False, ""
 
 
-def default_template(fmt: str) -> str:
-    """The model's own prompt for a format, with its per-image parts as {tags} and {characters}."""
+def default_template(fmt: str, captioner: str = "toriigate", length: str = "any") -> str:
+    """The model's own prompt for a format, with its per-image parts as {tags} and {characters} where it has them."""
+    spec = captioner_of(captioner)
+    if spec.kind != "vlm":
+        raise CaptionError(f"{spec.key} is a tagger: it has no prompt")
+    if fmt not in spec.formats:
+        fmt = spec.default_format
+    if spec.key == "joycaption":
+        return joycaption_prompt(fmt, length)
+    if spec.key == "gemma4":
+        return GEMMA_PROMPTS[fmt]
     return _FORMAT_HEAD + tg.prompts_b[fmt] + "\n" + TAGS_SLOT + CHARS_SLOT
+
+
+def joycaption_prompt(fmt: str, length: str = "any") -> str:
+    """One of JoyCaption's own prompts: the plain wording, the one with a word count, or the one with a length."""
+    plain, counted, sized = joy.PROMPTS[fmt]
+    length = (str(length or "any")).strip().lower()
+    if length == "any":
+        return plain
+    if length.isdigit():
+        return counted.format(word_count=length)
+    if length not in joy.LENGTHS:
+        raise CaptionError(f"unknown length '{length}' (choose from: {', '.join(joy.LENGTHS)}, or a number of words)")
+    return sized.format(length=length)
+
+
+def spoken(tag: str, opts: Options) -> str:
+    """A tag or name as it goes into a sentence: 'hatsune miku', not 'hatsune_miku' (prompts.py does this itself for
+    ToriiGate). Kaomoji keep their underscores, and the booru tag style keeps everything as it is."""
+    return tag if opts.tag_style == "booru" or tag in KAOMOJIS else tag.replace("_", " ")
+
+
+def generic_sections(item: dict, opts: Options) -> Tuple[str, str]:
+    """(tag section, character section) for models without prompts.py: plain sentences, each '' when it has nothing
+    to say. The tags are hints, and said to be: a general model otherwise copies a wrong tag into the caption."""
+    tags = ""
+    if opts.use_tags and item["tags"]:
+        tags = ("\nBooru tags for this image, as hints (they can be incomplete or wrong; use one only where it matches "
+                "what you see): " + ", ".join(spoken(t, opts) for t in item["tags"]) + "\n")
+    names = [spoken(c, opts) for c in item["characters"]] if opts.names != "none" else []
+    if names:
+        chars = f"\nCharacters in the image: {', '.join(names)}. Use these names.\n"
+    elif opts.names == "recognize":
+        chars = "\nName a character only if you recognise them with certainty.\n"
+    else:
+        chars = "\nDo not name any character.\n"
+    return tags, chars
 
 
 def prompt_sections(query: str, fmt: str) -> Tuple[str, str]:
@@ -334,7 +514,7 @@ def custom_prompt_label(opts: Options) -> str:
 
 def prompt_warnings(opts: Options) -> List[str]:
     """Things about a custom prompt worth saying once before a run."""
-    if not opts.prompt.strip():
+    if not opts.prompt.strip() or captioner_of(opts).kind != "vlm":
         return []
     out = []
     if TAGS_SLOT not in opts.prompt and opts.use_tags:
@@ -348,20 +528,43 @@ def build_query(item: dict, opts: Options, key: str = "") -> Tuple[str, str]:
     """(user prompt, note). prompts.make_user_query shuffles the tags; seeding by the image's name keeps the prompt
     for an image the same from run to run. With a custom prompt, its {tags} and {characters} are replaced by the
     sections prompts.py wrote for this image."""
-    if opts.format not in tg.prompts_b:
-        raise CaptionError(f"unknown format '{opts.format}' (choose from: {', '.join(FORMATS)})")
+    spec = captioner_of(opts)
+    if spec.kind != "vlm":
+        return "", ""
+    if spec.key != "toriigate":
+        return build_generic_query(item, opts, spec)
+    fmt = format_of(opts)
     use_names, add_chars, note = name_settings(item, opts)
     state = random.getstate()
     random.seed(key)
     try:
-        query = tg.make_user_query(copy.deepcopy(item), opts.format, use_names, opts.use_tags and bool(item["tags"]),
+        query = tg.make_user_query(copy.deepcopy(item), fmt, use_names, opts.use_tags and bool(item["tags"]),
                                    add_chars, False, False, underscores_replace=(opts.tag_style != "booru"))
     finally:
         random.setstate(state)
     if opts.prompt.strip():
-        sections = dict(zip((TAGS_SLOT, CHARS_SLOT), prompt_sections(query, opts.format)))
+        sections = dict(zip((TAGS_SLOT, CHARS_SLOT), prompt_sections(query, fmt)))
         query = _SLOTS.sub(lambda m: sections[m.group(0)], opts.prompt)
     return query, note
+
+
+def build_generic_query(item: dict, opts: Options, spec: Captioner) -> Tuple[str, str]:
+    """(user prompt, note) for JoyCaption and Gemma 4."""
+    fmt, note = format_of(opts), ""
+    names = [spoken(c, opts) for c in item["characters"]] if opts.names != "none" else []
+    if opts.prompt.strip():
+        template = opts.prompt
+    elif spec.key == "joycaption":
+        template = joycaption_prompt(fmt, opts.length)
+        # The author's own way to give a name. It is written for one, so it is only used with one.
+        if len(names) == 1:
+            template += " " + joy.NAME_OPTION.replace("{name}", names[0])
+        elif len(names) > 1:
+            note = f"JoyCaption's name instruction takes one name; {len(names)} are known, so none is given"
+    else:
+        template = GEMMA_PROMPTS[fmt]
+    sections = dict(zip((TAGS_SLOT, CHARS_SLOT), generic_sections(item, opts)))
+    return _SLOTS.sub(lambda m: sections[m.group(0)], template).rstrip("\n"), note
 
 
 def encode_image(path: Path) -> Tuple[str, Tuple[int, int]]:
@@ -383,16 +586,26 @@ def encode_image(path: Path) -> Tuple[str, Tuple[int, int]]:
         return base64.b64encode(buf.getvalue()).decode("ascii"), im.size
 
 
+def request_settings(opts: Options) -> dict:
+    """Temperature, token limit and the model's further sampling settings: yours where given, else the model's."""
+    spec = captioner_of(opts)
+    out = {"max_tokens": int(opts.max_tokens or spec.max_tokens),
+           "temperature": float(spec.temperature if opts.temperature is None else opts.temperature)}
+    out.update(spec.sampling)
+    return out
+
+
 def request_caption(client: httpx.Client, base_url: str, image_b64: str, query: str, opts: Options) -> dict:
+    spec = captioner_of(opts)
     payload = {
-        "model": "toriigate",
+        "model": "toriigate",     # the alias llama-server is started with (see LlamaServer.command), whatever it serves
         "messages": [
             {"role": "system", "content": [{"type": "text", "text": opts.system_prompt if opts.system_prompt.strip()
-                                                                    else tg.system_prompt}]},
+                                                                    else spec.system_prompt}]},
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
                                          {"type": "text", "text": query}]},
         ],
-        "max_tokens": int(opts.max_tokens), "temperature": float(opts.temperature), "stream": False,
+        "stream": False, **request_settings(opts),
     }
     if int(opts.seed) >= 0:
         payload["seed"] = int(opts.seed)
@@ -414,8 +627,8 @@ def request_caption(client: httpx.Client, base_url: str, image_b64: str, query: 
     return {"text": text, "finish_reason": choice.get("finish_reason"), "usage": data.get("usage") or {}}
 
 
-def write_caption(image: Path, text: str) -> Path:
-    dest = caption_path(image)
+def write_caption(image: Path, text: str, captioner="toriigate") -> Path:
+    dest = caption_path(image, captioner)
     tmp = dest.with_name(dest.name + ".part")
     tmp.write_text(text.rstrip() + "\n", encoding="utf-8")
     os.replace(tmp, dest)
@@ -606,6 +819,8 @@ class Session:
         self.emit = emit
         self.server: Optional[LlamaServer] = None
         self.base_url: Optional[str] = None
+        self.loaded: Optional[Tuple[str, str, str]] = None    # (repo, model, mmproj) the running server was started with
+        self.tagger = None                                     # a loaded taggers.OnnxTagger, between images
         self.client = httpx.Client()
 
     def log(self, msg: str) -> None:
@@ -615,11 +830,20 @@ class Session:
         pct = f"{100 * done / total:.0f}%" if total else ""
         self.emit(Event("progress", f"⬇ {name}: {done / 2**20:,.0f} / {total / 2**20:,.0f} MB {pct}", done, total))
 
-    def prepare(self, stop_event: Optional[threading.Event] = None) -> str:
-        """Download what's missing, start llama-server (or check the external one); returns its URL."""
-        if self.base_url and (self.server is None or self.server.alive()):
-            return self.base_url
+    def prepare(self, stop_event: Optional[threading.Event] = None, captioner="toriigate") -> str:
+        """Download what's missing, start llama-server with this model (or check the external one); returns its URL.
+        A server that is running another model is stopped first."""
+        spec = captioner_of(captioner)
+        if spec.kind != "vlm":
+            raise SetupError(f"{spec.key} is a tagger: it doesn't run in llama-server")
         cfg = self.cfg
+        repo, model_name, mmproj_name = wanted = server_files(cfg, spec)
+        # self.loaded is None for a server this session didn't start itself: it is taken as it is.
+        if self.base_url and (self.server is None or self.server.alive()) and (cfg.mode == "external" or self.loaded in (None, wanted)):
+            return self.base_url
+        if self.server is not None:
+            self.close(force=True)
+        self.unload_tagger()
         if cfg.mode == "external":
             url = cfg.url.strip().rstrip("/")
             if not url:
@@ -642,23 +866,79 @@ class Session:
             if exe is None:
                 self.log(f"⬇ Downloading llama.cpp {LLAMA_CPP_TAG} (Windows, CUDA 12.4)…")
                 exe = ensure_llama_server(self._progress)
-        self.log("📦 Model files…")
-        model = model_file(cfg.repo, cfg.model, self._progress)
-        mmproj = model_file(cfg.repo, cfg.mmproj, self._progress)
+        self.log(f"📦 Model files ({spec.key}: {repo})…")
+        model = model_file(repo, model_name, self._progress)
+        mmproj = model_file(repo, mmproj_name, self._progress)
         self.server = LlamaServer(exe, model, mmproj, cfg.gpu_layers, cfg.ctx)
         self.log(f"🚀 Loading {model.name} + {mmproj.name} in llama-server (port {self.server.port})…")
         t0 = time.time()
         self.base_url = self.server.start(stop_event=stop_event)
+        self.loaded = wanted
         self.log(f"✅ Model ready in {time.time() - t0:.0f} s")
         return self.base_url
 
+    # --- the two taggers: no server, the model runs in this process (taggers.py, shared with the trainer)
+    def prepare_tagger(self, captioner) -> str:
+        spec = captioner_of(captioner)
+        if taggers is None:
+            raise SetupError("The taggers need taggers.py from the TrainFlow folder (two levels up from the captioner) and "
+                             "its Python packages (onnxruntime, numpy); they weren't found.")
+        if self.tagger is not None and self.tagger.spec.key == spec.key and self.tagger.model is not None:
+            return "already loaded"
+        self.unload_tagger()
+        if self.server is not None:        # one model on the GPU at a time
+            self.close(force=True)
+        tagger = taggers.OnnxTagger(spec.key)
+        if tagger.missing_files():
+            self.log(f"⬇ {tagger.spec.label} isn't in {tagger.model_dir} yet: downloading it from "
+                     f"huggingface.co/{tagger.spec.repo} …")
+            try:
+                tagger.ensure_files(self._progress)
+            except taggers.TaggerError as e:
+                raise SetupError(str(e)) from e
+        try:
+            mode = tagger.load_model()
+        except Exception as e:  # noqa: BLE001  (onnxruntime's errors aren't one class)
+            raise SetupError(f"couldn't load {tagger.spec.label}: {e}") from e
+        self.tagger = tagger
+        self.log(f"🚀 {tagger.spec.label} loaded using: {mode}")
+        if not tagger.spec.has_characters:
+            self.log(f"ℹ️ {tagger.spec.label} has general tags only: no character names.")
+        return mode
+
+    def unload_tagger(self) -> None:
+        if self.tagger is not None:
+            self.tagger.unload_model()
+            self.tagger = None
+
+    def tag_one(self, image: Path, opts: Options, write: bool = True) -> dict:
+        spec = self.tagger.spec
+        gen = spec.general_threshold if opts.general_threshold is None else float(opts.general_threshold)
+        char = spec.character_threshold if opts.character_threshold is None else float(opts.character_threshold)
+        t0 = time.time()
+        with Image.open(image) as im:
+            text = self.tagger.predict(ImageOps.exif_transpose(im), gen, char)     # tag what the picture shows
+        if not text:
+            raise CaptionError(f"no tag reached the threshold ({gen:g})")
+        res = {"text": text, "finish_reason": "stop", "usage": {}, "seconds": time.time() - t0, "query": "",
+               "note": f"threshold {gen:g}" + (f", characters {char:g}" if spec.has_characters else ""), "source": "",
+               "item": {"tags": [], "characters": []}, "size": None}
+        if write:
+            res["path"] = write_caption(image, text, opts.captioner)
+        return res
+
     def close(self, force: bool = False) -> None:
+        if self.tagger is not None and (force or not self.cfg.keep_running):
+            self.unload_tagger()
+            self.log("⏏ Tagger unloaded")
         if self.server is not None and (force or not self.cfg.keep_running):
             self.server.stop()
-            self.server, self.base_url = None, None
+            self.server, self.base_url, self.loaded = None, None, None
             self.log("⏏ Model unloaded")
 
     def caption_one(self, image: Path, opts: Options, index=None, write: bool = True) -> dict:
+        if captioner_of(opts).kind == "tagger":
+            return self.tag_one(image, opts, write)
         item, source = grounding(image, index, opts)
         query, note = build_query(item, opts, image.name)
         b64, size = encode_image(image)
@@ -666,14 +946,18 @@ class Session:
         res = request_caption(self.client, self.base_url, b64, query, opts)
         res.update(seconds=time.time() - t0, query=query, note=note, source=source, item=item, size=size)
         if write:
-            res["path"] = write_caption(image, res["text"])
+            res["path"] = write_caption(image, res["text"], opts.captioner)
         return res
 
     def caption_folder(self, folder: Path, opts: Options, stop_event: Optional[threading.Event] = None,
                        limit: Optional[int] = None) -> dict:
         folder = Path(folder)
+        spec = captioner_of(opts)
+        is_tagger = spec.kind == "tagger"
+        hints_used = uses_tag_hints(opts)
+        fmt = format_of(opts)
         images = list_images(folder)
-        todo = [im for im in images if opts.overwrite or not caption_path(im).exists()]
+        todo = [im for im in images if opts.overwrite or not caption_path(im, spec.key).exists()]
         skipped = len(images) - len(todo)
         if limit and len(todo) > limit:
             todo = todo[:limit]
@@ -681,26 +965,34 @@ class Session:
         if not images:
             self.log("❌ No images in this folder.")
             return summary
-        self.log(f"🖼 {len(images)} image(s): {len(todo)} to caption"
+        self.log(f"🖼 {len(images)} image(s): {len(todo)} to caption with {spec.key} → <name>{spec.suffix}"
                  + (f" (limit {limit})" if limit and len(todo) == limit else "")
-                 + (f", {skipped} already have {NL_CAPTION_SUFFIX} (overwrite is off)" if skipped else ""))
+                 + (f", {skipped} already have {spec.suffix} (overwrite is off)" if skipped else ""))
         if not todo:
             return summary
+        if opts.format and opts.format != fmt and not is_tagger:
+            self.log(f"ℹ️ '{opts.format}' isn't one of {spec.key}'s formats: using '{fmt}'.")
         for w in prompt_warnings(opts):
             self.log(w)
         stop_event = stop_event or threading.Event()
-        index = EmbeddedTagIndex(folder) if EmbeddedTagIndex is not None else None
-        if index is None:
+        index = EmbeddedTagIndex(folder) if EmbeddedTagIndex is not None and not is_tagger else None
+        if index is None and not is_tagger:
             self.log(NO_READER)
+        if spec.kind == "vlm" and opts.use_tags and not hints_used and not opts.prompt.strip():
+            self.log(f"ℹ️ {spec.key}'s own prompts have no place for tags, so the images' tags aren't sent"
+                     + (" (a single known character name is)." if spec.key == "joycaption" and opts.names != "none" else "."))
         # Before the model loads: if the first images have no tag hints at all, say so and say what they do carry.
         probe = todo[:HINT_PROBE]
-        probed = [grounding(im, index, opts)[0] for im in probe] if opts.use_tags else []
+        probed = [grounding(im, index, opts)[0] for im in probe] if hints_used else []
         if probed and not any(item["tags"] or item["characters"] for item in probed):
             self.log(f"⚠️ No tag hints for {'any of the first ' + str(len(probe)) + ' images' if len(probe) > 1 else 'this image'}: "
                      f"the captions are written from the picture alone.")
             self.log(f"   {probe[0].name} — {why_no_hints(probe[0], index)}")
             self.log(f"   Tags are read from {TAG_FIELDS}. 🔎 Check hints lists every image.")
-        self.prepare(stop_event)
+        if is_tagger:
+            self.prepare_tagger(spec.key)
+        else:
+            self.prepare(stop_event, spec.key)
         log_file = folder / LOG_NAME
         t_start = time.time()
         hint_counts = {"embedded tags": 0, ".txt": 0, "none": 0}
@@ -728,8 +1020,10 @@ class Session:
                         ".txt" if res["source"] and not res["source"].startswith("names given") else "none"] += 1
             tokens = res["usage"].get("completion_tokens")
             warn = " ⚠️ hit the token limit (caption may be cut off)" if res["finish_reason"] == "length" else ""
-            self._append_log(log_file, f"{image.name}  {opts.format}{custom_prompt_label(opts)}  {res['seconds']:.1f}s"
-                             + (f"  {tokens} tokens" if tokens else "") + f"  hints: {res['source'] or 'none'}"
+            self._append_log(log_file, f"{image.name}  " + ("" if spec.key == "toriigate" else f"{spec.key}  ")
+                             + f"{fmt}{custom_prompt_label(opts)}  {res['seconds']:.1f}s"
+                             + (f"  {tokens} tokens" if tokens else "")
+                             + ("" if is_tagger else f"  hints: {res['source'] or 'none'}")
                              + (f"  ({res['note']})" if res["note"] else "") + warn)
             elapsed = time.time() - t_start
             eta = elapsed / n * (len(todo) - n)
@@ -740,7 +1034,7 @@ class Session:
         summary["hints"] = hint_counts
         self.log(f"🏁 Captioned {summary['captioned']}, skipped {summary['skipped']}, failed {summary['failed']}."
                  + (f" Tag hints: {hint_counts['embedded tags']} from embedded tags, {hint_counts['.txt']} from .txt, "
-                    f"{hint_counts['none']} none." if summary["captioned"] and opts.use_tags else "")
+                    f"{hint_counts['none']} none." if summary["captioned"] and hints_used else "")
                  + f" Log: {log_file.name}")
         return summary
 
@@ -757,14 +1051,21 @@ class Session:
 # Command line
 # ======================================================================================================================
 def parse_args(argv=None):
+    formats = "\n".join(f"{spec.key}  →  <name>{spec.suffix}   ({spec.label.split(' — ')[0]})\n"
+                        + "\n".join(f"  {k:20s} {v}" + ("  [default]" if k == spec.default_format else "")
+                                    for k, v in spec.formats.items()) for spec in CAPTIONERS.values())
     ap = argparse.ArgumentParser(
         prog="toriigate_captioner",
-        description="Natural-language captions with ToriiGate 0.5 (writes <image>.toriigate.txt next to each image).",
+        description="Captions for a folder of images, from the model you choose. Each model writes its own file next "
+                    "to each image (<image>.toriigate.txt, <image>.joycaption.txt, …); <image>.txt is never touched.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="formats:\n" + "\n".join(f"  {k:20s} {v}" for k, v in FORMAT_NOTES.items()))
+        epilog="models and their formats:\n" + formats)
     ap.add_argument("folder", nargs="?", help="folder of images")
     g = ap.add_argument_group("captions")
-    g.add_argument("--format", default="short", choices=FORMATS)
+    g.add_argument("--captioner", default=DEFAULT_CAPTIONER, choices=list(CAPTIONERS),
+                   help="the model to caption with (default: toriigate); each writes its own file, see below")
+    g.add_argument("--format", default="", help="one of the model's formats, listed below (default: the model's own default)")
+    g.add_argument("--length", default="any", help="joycaption: " + ", ".join(joy.LENGTHS) + ", or a number of words")
     g.add_argument("--names", default="known", choices=list(NAMES_MODES), help="; ".join(f"{k}: {v}" for k, v in NAMES_MODES.items()))
     g.add_argument("--characters", default="", help="comma-separated names to use for every image (e.g. your trigger word)")
     g.add_argument("--no-tags", action="store_true", help="don't give the image's booru tags as hints")
@@ -772,30 +1073,43 @@ def parse_args(argv=None):
                    help="report where each image's tag hints would come from, and why some have none; loads nothing")
     g.add_argument("--tag-style", default="plain", choices=["plain", "booru"])
     g.add_argument("--include-artists", action="store_true", help="also pass artist tags as hints")
-    g.add_argument("--overwrite", action="store_true", help="caption images that already have a .toriigate.txt")
+    g.add_argument("--overwrite", action="store_true", help="caption images that already have this model's caption file")
     g.add_argument("--limit", type=int, default=0, help="caption at most this many images")
-    g.add_argument("--temperature", type=float, default=TEMPERATURE)
-    g.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
+    g.add_argument("--temperature", type=float, default=None, help="default: the model's (toriigate 0.5, joycaption 0.6, gemma4 1.0)")
+    g.add_argument("--max-tokens", type=int, default=None, help="default: the model's (toriigate 2048, joycaption and gemma4 512)")
     g.add_argument("--seed", type=int, default=-1)
+    g.add_argument("--general-threshold", type=float, default=None, help="wd, kagami: keep tags above this (default: wd 0.35, kagami 0.37)")
+    g.add_argument("--character-threshold", type=float, default=None, help="wd: keep character tags above this (default 0.85)")
     g.add_argument("--dry-run", action="store_true", help="print the prompt for each image; load nothing")
-    p = ap.add_argument_group("your own prompt (the model card discourages changing it: try a few images first)")
+    p = ap.add_argument_group("your own prompt (ToriiGate's card discourages changing it, and JoyCaption only follows its "
+                              "own prompts: try a few images first)")
     p.add_argument("--show-prompt", action="store_true",
                    help="print the model's own prompt for --format as a template, and its system prompt, then exit")
     p.add_argument("--prompt-file", default="",
                    help=f"use this prompt template instead: {TAGS_SLOT} and {CHARS_SLOT} are replaced by each "
                         "image's tag and character sections (start from --show-prompt)")
     p.add_argument("--system-prompt-file", default="", help="use this system prompt instead of the model's own")
-    s = ap.add_argument_group("model and server")
+    s = ap.add_argument_group("model and server (toriigate, joycaption, gemma4)")
     s.add_argument("--server-url", default="", help="use an already running llama-server (or compatible) at this URL")
     s.add_argument("--llama-server", default="", help="path to llama-server to run (default: download llama.cpp on Windows)")
-    s.add_argument("--repo", default=MODEL_REPO)
-    s.add_argument("--model", default=MODEL_FILE, help="GGUF file in --repo, or a local path")
-    s.add_argument("--mmproj", default=MMPROJ_FILE, help="vision projector file in --repo, or a local path")
+    s.add_argument("--repo", default="", help="Hugging Face repo of the GGUF build (default: the model's own)")
+    s.add_argument("--model", default="", help="GGUF file in --repo, or a local path (default: the model's own)")
+    s.add_argument("--mmproj", default="", help="vision projector file in --repo, or a local path (default: the model's own)")
     s.add_argument("--gpu-layers", default="all")
     s.add_argument("--ctx", type=int, default=8192)
-    s.add_argument("--download-only", action="store_true", help="download llama.cpp and the model, then exit")
-    s.add_argument("--list-files", action="store_true", help="list the .gguf files in --repo and exit")
-    return ap.parse_args(argv)
+    s.add_argument("--download-only", action="store_true", help="download what --captioner needs, then exit")
+    s.add_argument("--list-files", action="store_true", help="list the .gguf files in the model's repo and exit")
+    a = ap.parse_args(argv)
+    spec = CAPTIONERS[a.captioner]
+    if a.format and a.format not in spec.formats:
+        ap.error(f"--format {a.format}: not one of {a.captioner}'s formats ({', '.join(spec.formats)})")
+    a.format = a.format or spec.default_format
+    if a.captioner == "joycaption":
+        try:
+            joycaption_prompt(a.format, a.length)
+        except CaptionError as e:
+            ap.error(f"--length: {e}")
+    return a
 
 
 def main(argv=None) -> int:
@@ -805,8 +1119,13 @@ def main(argv=None) -> int:
         except (AttributeError, ValueError):
             pass
     a = parse_args(argv)
+    spec = CAPTIONERS[a.captioner]
     if a.show_prompt:
-        print(f"===== prompt template ({a.format})\n{default_template(a.format)}\n===== system prompt\n{tg.system_prompt}")
+        if spec.kind != "vlm":
+            print(f"{spec.key} is a tagger: it has no prompt.")
+            return 0
+        print(f"===== prompt template ({spec.key}, {a.format})\n{default_template(a.format, spec.key, a.length)}\n"
+              f"===== system prompt\n{spec.system_prompt}")
         return 0
     try:
         prompt, system = (Path(f).read_text(encoding="utf-8-sig") if f else ""
@@ -814,9 +1133,10 @@ def main(argv=None) -> int:
     except OSError as e:
         print(f"can't read {e.filename}: {e.strerror}")
         return 2
-    opts = Options(format=a.format, names=a.names, characters=a.characters, use_tags=not a.no_tags,
-                   tag_style=a.tag_style, include_artists=a.include_artists, overwrite=a.overwrite,
-                   temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed, prompt=prompt, system_prompt=system)
+    opts = Options(captioner=a.captioner, format=a.format, length=a.length, names=a.names, characters=a.characters,
+                   use_tags=not a.no_tags, tag_style=a.tag_style, include_artists=a.include_artists, overwrite=a.overwrite,
+                   temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed, prompt=prompt, system_prompt=system,
+                   general_threshold=a.general_threshold, character_threshold=a.character_threshold)
     cfg = ServerConfig(mode="external" if a.server_url else ("local" if a.llama_server else "auto"),
                        llama_server=a.llama_server, url=a.server_url, repo=a.repo, model=a.model, mmproj=a.mmproj,
                        gpu_layers=a.gpu_layers, ctx=a.ctx)
@@ -831,16 +1151,27 @@ def main(argv=None) -> int:
             print(e.message, flush=True)
 
     if a.list_files:
-        for name, size in list_repo_files(a.repo):
+        if spec.kind != "vlm":
+            print(f"{spec.key} is a tagger: its files are fixed (see taggers.py).")
+            return 0
+        for name, size in list_repo_files(server_files(cfg, spec)[0]):
             print(f"{size / 2**30:6.2f} GB  {name}")
         return 0
     session = Session(cfg, emit)
     try:
         if a.download_only:
+            if spec.kind == "tagger":
+                if taggers is None:
+                    raise SetupError("taggers.py (in the TrainFlow folder) or its packages weren't found")
+                tagger = taggers.OnnxTagger(spec.key)
+                tagger.ensure_files(session._progress)
+                print("\n" + "\n".join(str(tagger.model_dir / local) for _, local in tagger.spec.files))
+                return 0
             if cfg.mode == "auto":
                 ensure_llama_server(session._progress)
-            for f in (a.model, a.mmproj):
-                print("\n" + str(model_file(a.repo, f, session._progress)))
+            repo, model_name, mmproj_name = server_files(cfg, spec)
+            for f in (model_name, mmproj_name):
+                print("\n" + str(model_file(repo, f, session._progress)))
             return 0
         if not a.folder:
             print("give a folder of images (see --help)")
@@ -852,17 +1183,24 @@ def main(argv=None) -> int:
         if a.check_hints:
             print("\n".join(hint_report(folder, opts, a.limit or None)))
             return 0
+        if a.dry_run and spec.kind != "vlm":
+            for image in list_images(folder)[: a.limit or None]:
+                print(f"{image.name} -> {caption_path(image, spec.key).name}")
+            print(f"{spec.key} is a tagger: there is no prompt to show.")
+            return 0
         if a.dry_run:
             for w in prompt_warnings(opts):
                 print(w)
             if opts.system_prompt.strip():
                 print(f"===== system prompt\n{opts.system_prompt}")
+            hints_used = uses_tag_hints(opts)
             index = EmbeddedTagIndex(folder) if EmbeddedTagIndex is not None else None
             for image in list_images(folder)[: a.limit or None]:
                 item, source = grounding(image, index, opts)
                 query, note = build_query(item, opts, image.name)
-                print(f"===== {image.name}   (hints: {source or 'none'}){'   ' + note if note else ''}"
-                      + ("" if source else f"\n      [{why_no_hints(image, index)}]") + f"\n{query}")
+                print(f"===== {image.name}   (hints: {(source or 'none') if hints_used or source.endswith('names given') else 'not sent'})"
+                      f"{'   ' + note if note else ''}"
+                      + ("" if source or not hints_used else f"\n      [{why_no_hints(image, index)}]") + f"\n{query}")
             return 0
         stop = threading.Event()
         try:

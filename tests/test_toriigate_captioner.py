@@ -504,14 +504,15 @@ for n in ("b", "a"):
     (d / f"{n}.toriigate.txt").write_text(f"A picture called {n}.\n\nSecond paragraph.", encoding="utf-8")
 out = drain(g, g["inspect_dataset"](str(d), "kw"))
 check("inspector: counts natural-language captions, doesn't call them orphans or multi-line tag captions",
-      "2/2 image(s) have a natural-language caption" in out and "with no image" not in out and "more than one line" not in out, out)
+      "2/2 image(s) have a natural-language caption from the captioner (.toriigate.txt, ToriiGate)" in out and "with no image" not in out
+      and "more than one line" not in out, out)
 check("inspector: tag statistics ignore them", "Captions: 2 " in out or "Captions: 2 |" in out, out.splitlines()[:2])
 drain(g, g["rename_dataset_sequential"](str(d)))
 check("Rename to Numbers renames the natural-language caption with its image",
       (d / "001.toriigate.txt").read_text(encoding="utf-8").startswith("A picture called a") and not (d / "a.toriigate.txt").exists())
 (d / "zz_orphan.toriigate.txt").write_text("x", encoding="utf-8")
 out = drain(g, g["inspect_dataset"](str(d), "kw"))
-check("inspector: a natural-language caption without its image is flagged", "natural-language caption(s) with no image: zz_orphan.toriigate.txt" in out)
+check("inspector: a natural-language caption without its image is flagged", "captioner file(s) with no image: zz_orphan.toriigate.txt" in out)
 d = tmpdir()
 a = Image.open(REAL / "astronaut.png").convert("RGB")
 a.save(d / "big.png")

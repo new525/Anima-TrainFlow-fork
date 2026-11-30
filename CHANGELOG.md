@@ -3,6 +3,63 @@
 All notable changes to this fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/Anima-TrainFlow) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.19] - 2026-11-29
+
+A choice of captioning models. The captioner gains JoyCaption, Gemma 4 and two taggers next to ToriiGate, each writing its own file; the trainer's Auto-Caption gains the Kagami tagger; and a MOSS-Image run can train on any of the files.
+
+**Updating from 1.18:** no new dependencies; just replace the files. Settings carry over: a saved *Caption Source* keeps its meaning, and the captioner's saved ToriiGate defaults no longer follow you to another model.
+
+### Added
+- **Captioner: a Model box with five models, each writing to its own file next to the image.**
+
+  | Model | Writes |
+  |---|---|
+  | ToriiGate 0.5 (default, as before) | `<name>.toriigate.txt` |
+  | JoyCaption Beta One | `<name>.joycaption.txt` |
+  | Gemma 4 E4B | `<name>.gemma4.txt` |
+  | WD EVA02-Large tagger v3 | `<name>.wd.txt` |
+  | Kagami-24k tagger | `<name>.kagami.txt` |
+
+  - Only the model you choose is downloaded, on first use. One model is loaded at a time.
+  - Each model has its own caption formats, and "overwrite" and "skip what's done" go by that model's file.
+  - Command line: `--captioner joycaption` (or `gemma4`, `wd`, `kagami`), `--length`, `--general-threshold`, `--character-threshold`.
+- **JoyCaption** runs with its author's own prompts (six caption types, copied unchanged into `joycaption_prompts.py`), system prompt and sampling settings.
+  - Tags aren't sent to it: its card says it "is not a general instruction follower".
+  - One known character name is passed through the author's own "refer to them as" instruction; with several known, none is.
+- **Gemma 4** has no captioning prompt of its own, so the two prompts (`short`, `long`) are this fork's, written for training captions. The image's tags go in as hints that may be wrong, and it runs with Google's recommended sampling.
+- **The two taggers in the captioner** write tags in the trainer's caption format and leave `<name>.txt` alone.
+- **Trainer: a Tagger box under Auto-Caption Dataset**, WD EVA02-Large v3 (default) or Kagami-24k.
+  - Kagami has a larger vocabulary of general tags (24,000 against 8,106) and **no character tags**. The log says so, and the character threshold is greyed out.
+  - Choosing a tagger sets the general threshold to that model's suggestion (0.35 / 0.37).
+  - In the trainer either tagger writes `<name>.txt`, the caption training reads. Only the captioner writes `.wd.txt` / `.kagami.txt`.
+  - A tagger model that isn't in `models/` is downloaded on first use. That includes the WD tagger, which had to be fetched by hand before.
+- **MOSS-Image, Caption Source:** now a set of tick boxes, one per kind of caption file (ToriiGate, JoyCaption, Gemma 4, Tags, WD tagger, Kagami tagger).
+  - With several ticked, each image carries one caption per kind it has, and one is picked at random at every step. This is the old *Both*, for any combination.
+  - The log lists the images that lack one of the ticked kinds; an image with none of them stops the run.
+
+### Changed
+- **The dataset tools treat every one of the captioner's files as part of its image**, as they did `.toriigate.txt`: 🔢 Rename to Numbers renames them, the duplicate check sets them aside and copies each to the kept copy, and 🔎 Inspect Dataset counts them per model.
+- The tagger code moved out of `app.py` into `taggers.py`, shared with the captioner. The WD tagger is given the same input and writes the same captions as before.
+- `caption_files.py` is the one list of caption files, shared by the trainer and the captioner.
+- Captioner settings: temperature, token limit and model files are now "the model's own" unless you set them. Settings saved by 1.18 that hold ToriiGate's defaults are read as unset, so they don't apply to another model.
+- A run's `run.json` records its caption kinds as a list (`["toriigate", "tags"]`). Runs started before 1.19 keep working.
+
+### Tests
+- **New, `test_taggers.py`** (29 checks, 22 without the model files): each model is given exactly the input its reference code makes. With the real models present, both are run on the CPU.
+- **New, `test_captioner_models.py`** (79 checks, 77 without the tagger models): each model's file, formats, prompts and request settings, what reaches llama-server, one model loaded at a time, the taggers, the command line, and the UI's switching and settings migration.
+- **New, `test_caption_files.py`** (28 checks): the shared file list, the dataset tools with all five files, Auto-Caption with either tagger.
+- `test_moss.py` (16 new checks): Caption Source with the new kinds, saved settings of every earlier form, a run on two and three kinds.
+- `e2e/test_captioner_ui.py` (5 new checks): switching model through the served page, a JoyCaption run, 🔍 Try one image with Gemma 4.
+
+### Verified
+- `tests/run_all.py` on Linux with Python 3.10: 26 scripts, the four trainer scripts with the trainer's packages.
+- **Both taggers were run for real**, on the CPU, with the files from Hugging Face.
+  - WD: the new code's input is identical to the old code's on every test picture, and so are the captions.
+  - Kagami: the input is identical to what the model's own `predict.py` makes. The two models want different layouts, and a wrong one doesn't fail, it only tags worse.
+- JoyCaption and Gemma 4: the files exist under the names and sizes used; each model file carries its own chat template; Gemma 4 is in the supported-model list of llama.cpp `b12211`, the release the captioner downloads.
+- **Not run: JoyCaption and Gemma 4 themselves.** Everything up to the request to llama-server is tested. That llama.cpp loads these two models, and what their captions look like, is not. Gemma 4's prompts are untried on the real model.
+- **Not run:** the taggers on a GPU; the browser test (the trainer's page gained a dropdown and its Caption Source changed from a dropdown to tick boxes).
+
 ## [1.18] - 2026-11-29
 
 A button that renders new preview images for a finished or halted run: the prompts in the page now, with every LoRA the run has saved, as one grid.

@@ -6,14 +6,14 @@ This is a fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/A
 
 `Raw Images` ➔ `Smart Resize & Crop` ➔ `Auto-Tag` ➔ `Inspect` ➔ `Train` ➔ `Compare Checkpoints` ➔ `Ready LoRA`
 
-> **Current version: 1.18** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
+> **Current version: 1.19** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
 > Fork versions are numbered independently of upstream. Fork 1.1 was built on upstream's v1.1.0 code.
 
 ---
 
 ## How this fork differs from upstream
 
-| | Upstream (v1.1.0) | This fork (1.18) |
+| | Upstream (v1.1.0) | This fork (1.19) |
 |---|---|---|
 | **Models** | Anima 2B | Anima 2B and MOSS-Image |
 | **Refreshing the page during training** | The trainer hangs on a full output pipe, keeping its VRAM, and Stop can no longer reach it | Training carries on; any tab shows the live run |
@@ -27,8 +27,8 @@ This is a fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/A
 | **Duplicate images** | Not checked | Identical files and re-saved, resized or mirrored copies found during bucketing and set aside, keeping the largest |
 | **Re-running bucketing with new sizes** | Can overwrite your original images with crops | Non-destructive; originals are never touched |
 | **Phone photos** | Bucket chosen from unrotated size: cropped the wrong way | Rotated upright first |
-| **Captions** | WD tagger only | Tags already embedded by Grabber/exiftool first, written in Anima's caption format; WD tagger for the rest |
-| **Natural-language captions** | — | A separate ToriiGate 0.5 captioner writes `<name>.toriigate.txt` next to each image. MOSS-Image runs can train on them, on the tags, or on both; Anima runs read the tag captions |
+| **Captions** | WD tagger only | Tags already embedded by Grabber/exiftool first, written in Anima's caption format; for the rest a tagger of your choice, WD EVA02 or Kagami-24k |
+| **More captions per image** | — | A separate captioner with five models (ToriiGate 0.5, JoyCaption, Gemma 4, the WD and Kagami taggers), each writing its own file next to the image. MOSS-Image runs can train on any of them, alone or mixed; Anima runs read the tag captions |
 | **Dataset formats** | PNG, JPG, WebP, BMP (the tagger skipped BMP) | Also videos and GIFs (their middle frame), AVIF, JPEG XL, HEIC, and anything else Pillow or OpenCV can read |
 | **Dataset checks** | Pre-flight (its oversized-image check never fired) | Working pre-flight plus 🔎 Inspect Dataset |
 | **Bucketing / tagging during a refresh** | Interrupted with the tab | Run in the background |
@@ -79,6 +79,7 @@ This table is for Anima, plus the two dataset tools both models use (the WD tagg
 | Text encoder (Qwen3 0.6B) | `qwen_3_06b_base.safetensors` | `models/anima/text_encoder/` | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/text_encoders/qwen_3_06b_base.safetensors) |
 | VAE (Qwen-Image) | `qwen_image_vae.safetensors` | `models/anima/vae/` | [circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima/blob/main/split_files/vae/qwen_image_vae.safetensors) |
 | WD tagger (auto-captioning) | `model.onnx` + `selected_tags.csv` | `models/wd-eva02-large-tagger-v3/` | [model.onnx](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/resolve/main/model.onnx) (1.26 GB), [selected_tags.csv](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/resolve/main/selected_tags.csv) |
+| Kagami tagger (optional, auto-captioning) | `model_prob.onnx` + `selected_tags.csv` | `models/kagami-24k/` | [Redstonexs/kagami-24k](https://huggingface.co/Redstonexs/kagami-24k) (0.66 GB). **Downloaded by the app** the first time you choose it; nothing to do by hand. |
 | U2Net (smart cropping) | `u2net.onnx` | `models/u2net/` | [u2net.onnx](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx) |
 
 * The Anima model card says LoRAs should be trained on the **base** model, which is why it's listed here.
@@ -96,7 +97,7 @@ Run **`start_trainer.bat`**; the UI opens in your browser. Pick the model under 
   * **1.4** adds `pillow-jxl-plugin` for JPEG XL and `pillow-heif` for HEIC.
   * **1.5** through **1.13** add no dependencies. (1.9 lists `pandas` and `psutil` explicitly, but they were already installed.)
   * **1.14** replaces the bundled sd-scripts with v0.13.1, which needs newer `transformers`, `diffusers`, `accelerate`, `safetensors` and `huggingface-hub`. **Re-run `Install_Requirements.bat`**; training won't start on the old packages.
-  * **1.15** to **1.18** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
+  * **1.15** to **1.19** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
   * **If you installed Triton on a card older than the RTX 30 series** and stay on 1.16 or older, remove it, or MOSS-Image training stops at its first step: `python_embeded\python.exe -m pip uninstall -y triton-windows`. From 1.17 on it is left unused on such a card.
 
 ---
@@ -132,7 +133,12 @@ Then:
        * It's a `.log` rather than a `.txt` so it isn't mistaken for a caption.
      * **What isn't a duplicate:** colour variants of the same drawing, different sketches with the same pose, and brightness-edited or cropped versions.
 2. **Create .txt captions** writes a `.txt` for every image.
-   * **Embedded tags come first.** Tags that a downloader such as Grabber saved inside the image are used as they are, and the WD tagger only handles images without any.
+   * **Embedded tags come first.** Tags that a downloader such as Grabber saved inside the image are used as they are, and the tagger only handles images without any.
+   * **Tagger:** choose the model that tags the rest. Either way the result is `<name>.txt`, the caption training reads.
+     * **WD EVA02-Large v3** (default): general and character tags.
+     * **Kagami-24k:** a larger vocabulary of general tags (24,000 against WD's 8,106), but **no character names**. Its author's own benchmark puts it ahead of the WD tagger on recent Danbooru posts; nobody independent has checked that, and its card says most of its rarer tags are untested. It is downloaded the first time you use it (0.66 GB).
+     * Choosing a tagger sets *General Tags Threshold* to that model's suggestion: 0.35 for WD, 0.37 for Kagami.
+     * A missing tagger model is downloaded on first use, WD included.
      * **Where it looks:** XMP Subject/Keywords, IPTC Keywords, Windows keywords, or an `.xmp` sidecar. It reads the original in `original_images/` too, so it works after bucketing. It also reads tags saved in GIFs and videos.
      * **Format:** tags are rewritten to Anima's caption format — lowercase, spaces instead of underscores, `@` before artists, and the model card's order: meta, 1girl/1boy…, character, series, artist, general.
      * **Parentheses stay plain**, e.g. `hatsune miku (cosplay)`, in embedded and WD-tagger captions alike. Training reads captions literally, while Forge and ComfyUI strip a prompt's `\(` back to `(` before the text encoder sees it. So the backslash belongs in your prompts, not in captions.
@@ -162,13 +168,23 @@ These tools and training don't work on the same folder at once. 🚀 Start Train
 
 The tools run in the background; their progress shows in the log.
 
-### Natural-language captions (optional)
-`start_captioner.bat` opens a separate captioner that writes a natural-language caption for every image with [ToriiGate 0.5](https://huggingface.co/Minthy/ToriiGate-0.5).
-* It runs the model in llama.cpp. Both are downloaded on first use: about 5.2 GB for the model.
-* The image's Grabber tags or tag caption are passed to the model as hints, so characters get their right names. **🔎 Check hints** shows, without loading the model, where each image's hints come from and why some have none.
+### More captions: the captioner (optional)
+`start_captioner.bat` opens a separate captioner. It writes a caption for every image with the model you choose, and each model writes to its own file, so you can keep several:
+
+| Model | Writes | Good for |
+|---|---|---|
+| [ToriiGate 0.5](https://huggingface.co/Minthy/ToriiGate-0.5) (default) | `<name>.toriigate.txt` | Anime art. Uses your tags and character names as hints. |
+| [JoyCaption Beta One](https://huggingface.co/fancyfeast/llama-joycaption-beta-one-hf-llava) | `<name>.joycaption.txt` | Photos and mixed styles. Its own fixed prompts. |
+| [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B-it) | `<name>.gemma4.txt` | Captions written to your own instructions. |
+| WD EVA02-Large tagger v3 | `<name>.wd.txt` | Danbooru tags with character names. |
+| [Kagami-24k](https://huggingface.co/Redstonexs/kagami-24k) tagger | `<name>.kagami.txt` | Danbooru tags from a 24,000-tag vocabulary; no character names. |
+
+* The three caption models run in llama.cpp, the two taggers in onnxruntime. Everything is downloaded on first use, and only for the model you choose: 5 to 6 GB for a caption model.
+* With ToriiGate and Gemma 4, the image's Grabber tags or tag caption are passed to the model as hints, so characters get their right names. **🔎 Check hints** shows, without loading the model, where each image's hints come from and why some have none.
 * The prompt can be edited, starting from the model's own. Each image's tags and names are still filled in.
-* Each caption is saved as `<name>.toriigate.txt`; your tag captions aren't touched. The dataset tools above treat it as part of its image.
-* **MOSS-Image runs can train on these captions** (Caption Source). Anima runs read only `<name>.txt`.
+* Your tag captions (`<name>.txt`) aren't touched. The dataset tools above treat every one of these files as part of its image.
+* **MOSS-Image runs can train on any of them** (Caption Source). Anima runs read only `<name>.txt`.
+* JoyCaption and Gemma 4 have not been run by this fork's author; see the captioner's README for what was and wasn't checked.
 * There's a command line too. Details are in [tools/toriigate-captioner/README.md](tools/toriigate-captioner/README.md).
 
 ### Train
@@ -198,7 +214,7 @@ More options:
 **In short:**
 1. Run `Install_Triton_for_MOSS.bat` once (optional, RTX 30 series or newer only; see *Memory*).
 2. Download the three model files below.
-3. Caption the dataset: `start_captioner.bat` for natural-language captions, *Create .txt captions* for tags, or both.
+3. Caption the dataset: `start_captioner.bat` for natural-language captions (ToriiGate, JoyCaption or Gemma 4), *Create .txt captions* for tags, or both.
 4. Choose **MOSS-Image**, check **Caption Source**, set a Trigger Word, press **🚀 Start Training**.
 
 [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) is a 5B diffusion transformer with a Qwen3.5-9B text encoder and the FLUX.2 VAE. Choose **MOSS-Image** under *Model to train a LoRA for*; the page then shows that model's own paths, memory options and preview settings. Everything else works as for Anima: the dataset tools, Pause, Halt & Save, Resume Run, Train More, the checkpoint grid and the loss chart. The two models share nothing, so a dataset folder can be trained on both; each keeps its own cache files.
@@ -216,16 +232,22 @@ More options:
 * The tokenizer (about 20 MB) is downloaded from Hugging Face the first time a run starts. To train offline, put its files in a folder and set **Tokenizer folder**.
 * MOSS-Image is released under Apache 2.0; read the terms on the model pages.
 
-**Captions.** MOSS-Image was trained on long natural-language captions, so **Caption Source** offers three choices:
+**Captions.** MOSS-Image was trained on long natural-language captions. **Caption Source** lists every kind of caption file; tick the ones this run trains on:
 
-| Caption Source | A run reads | An image without it |
+| Caption Source | A run reads | Written by |
 |---|---|---|
-| Natural language (the default) | `<name>.toriigate.txt`, whole, line breaks included | stops the run before it starts |
-| Tags | the first line of `<name>.txt`, as Anima does | stops the run before it starts |
-| Both | both files: two captions per image, one picked at random at every step | trains on the one it has; the log lists those images |
+| ToriiGate (the default) | `<name>.toriigate.txt`, whole, line breaks included | the captioner |
+| JoyCaption | `<name>.joycaption.txt`, whole | the captioner |
+| Gemma 4 | `<name>.gemma4.txt`, whole | the captioner |
+| Tags | the first line of `<name>.txt`, as Anima does | *Create .txt captions*, or you |
+| WD tagger | the first line of `<name>.wd.txt` | the captioner |
+| Kagami tagger | the first line of `<name>.kagami.txt` | the captioner |
 
+* **One kind ticked:** an image without that file stops the run before it starts.
+* **Several ticked:** each image carries one caption per kind it has, and one is picked at random at every step. An image that lacks some of them trains on the ones it has, and the log lists those images. An image with none of them stops the run.
+* Up to 1.18 this was a choice of three (natural language, tags, both). Saved settings and existing runs keep their meaning.
 * The trigger word is added to each caption that doesn't contain it yet, so no caption gets it twice. In sentences it's matched as a whole word, in any letter case; in tags, as a tag.
-* With *Both*, each caption is encoded and cached, so caching takes twice as long and twice the disk space.
+* Every caption of an image is encoded and cached, so with two kinds ticked caching takes twice as long and twice the disk space.
 * Editing a caption, or switching the Caption Source, re-encodes just the captions that changed. ↩ Resume Run and ➕ Train More read the captions as they are when you press the button.
 * The captions a run used are in its folder: `configs/<keyword>_metadata.json`.
 
@@ -296,6 +318,8 @@ training/output/<keyword>/<YYYYmmdd_HHMMSS>/   one folder per run
   * On a real GPU: halt/resume through the bundled trainer (including the 1.9 fix for resuming with gradient accumulation), and block swap's VRAM savings.
   * On Windows: training surviving a closed console window.
   * The ToriiGate captioner with the real model on a GPU. Its llama.cpp handling was tested with a tiny model of the same architecture on the CPU.
+  * **JoyCaption and Gemma 4 in the captioner: not run at all.** What is sent to them is tested; that llama.cpp loads them and what they write is not.
+  * The two taggers on a GPU. Both real models were run on the CPU, and their inputs match their reference code exactly.
 
 See *Known limitations* in [CHANGELOG.md](CHANGELOG.md), and please open an issue if something misbehaves.
 
