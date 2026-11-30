@@ -1,5 +1,6 @@
 @echo off
 rem Command-line captioner:  toriigate_cli.bat "C:\Images\MyDataset" [options]    (--help lists them)
+rem Another model:           toriigate_cli.bat "C:\Images\MyDataset" --captioner joycaption   (or gemma4, wd, kagami)
 setlocal
 set "PY_EXE=%~dp0..\..\python_embeded\python.exe"
 if not exist "%PY_EXE%" (

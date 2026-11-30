@@ -14,6 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Gradio 6.17.3 looks up a status-code name that newer Starlette has renamed, on every button press, and Starlette
 # prints a deprecation warning each time. It says nothing about the request; keep it out of the console.
 warnings.filterwarnings("ignore", message=r"'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated")
+import caption_files  # noqa: E402
+from caption_files import CAPTION_KINDS, COMPANION_KINDS, KIND, caption_file, companion_of, owner_stem  # noqa: E402
+from taggers import DEFAULT_TAGGER, TAGGERS, OnnxTagger, TaggerError  # noqa: E402
+import taggers  # noqa: E402
 import gradio as gr
 import psutil
 from PIL import Image, ImageOps
@@ -161,11 +165,30 @@ MODEL_FAMILIES = [MODEL_ANIMA, MODEL_MOSS]
 MOSS_TRAIN_SCRIPT = TRAIN_DIR / "moss_image_train_network.py"
 MOSS_SWAPPABLE_BLOCKS = 40  # 42 DiT blocks; sd-scripts allows swapping at most num_blocks - 2
 MOSS_TE_LAYERS = 32
-# What a MOSS-Image run reads as captions. The model was trained on long natural-language captions.
+# What a MOSS-Image run reads as captions: one or more of the caption files in caption_files.py. The model was
+# trained on long natural-language captions. With several kinds chosen, each image carries one candidate per kind it
+# has and sd-scripts picks one at random at every step.
+MOSS_CAPTION_LABELS = [k.label for k in CAPTION_KINDS]
+DEFAULT_CAPTION_SOURCE = [KIND["toriigate"].label]
+# The three choices versions up to 1.18 had; settings and runs that recorded one of them still mean the same.
 CAPTIONS_NL = "Natural language (.toriigate.txt)"
 CAPTIONS_TAGS = "Tags (.txt)"
 CAPTIONS_BOTH = "Both (one picked at random each step)"
 MOSS_CAPTION_SOURCES = [CAPTIONS_NL, CAPTIONS_TAGS, CAPTIONS_BOTH]
+
+
+def caption_source_labels(value) -> List[str]:
+    """A caption-source setting (a list of labels or keys, or one of the old choices) as the list of labels the
+    Caption Source checkboxes show. Anything unreadable becomes the default."""
+    try:
+        keys = caption_files.kinds_from(value)
+    except ValueError:
+        keys = []
+    return [KIND[k].label for k in keys] or list(DEFAULT_CAPTION_SOURCE)
+
+
+def describe_caption_source(keys: List[str]) -> str:
+    return " + ".join(KIND[k].label for k in keys)
 MOSS_CAPTION_SEPARATOR = "---===---"  # sd-scripts' multiline_caption_separator: lines that start with it split candidates
 
 for d in [TRAIN_BASE, OUTPUT_BASE]:
@@ -663,6 +686,7 @@ class ToolRunner:
 
 tool_runner = ToolRunner()
 READ_ONLY_TOOLS = {"Dataset inspection"}
+PREVIEW_GRID_TOOL = "Preview grid"   # renders images with a run's saved LoRAs: needs the GPU to itself, touches no dataset
 GPU_TOOLS = {"Bucketing", "Auto-captioning"}
 
 
@@ -699,6 +723,8 @@ def tool_blocks_training(dataset_dir) -> Tuple[str | None, str | None]:
     name, folder = tool_runner.busy_info()
     if name is None or name in READ_ONLY_TOOLS:
         return None, None
+    if name == PREVIEW_GRID_TOOL:
+        return "⚠️ A preview grid is being generated on the GPU — wait for it to finish or press ⏹ Stop, then start training.", None
     if folder is None or dataset_dir is None or same_folder(folder, dataset_dir):
         return f"⚠️ {name} is still running on this dataset — wait for it to finish, then start training.", None
     if name in GPU_TOOLS:
@@ -863,7 +889,7 @@ DEFAULT_SETTINGS = {
     "moss_te_path": str(ROOT / "models" / "moss_image" / "text_encoder" / "qwen3.5_9b_int8_convrot.safetensors"),
     "moss_vae_path": str(ROOT / "models" / "moss_image" / "vae" / "flux2-vae.safetensors"),
     "moss_tokenizer_dir": "",  # empty: sd-scripts downloads the tokenizer (about 20 MB) from Hugging Face on first use
-    "moss_caption_source": CAPTIONS_NL,
+    "moss_caption_source": DEFAULT_CAPTION_SOURCE,
     "moss_convrot_int8": True,
     "moss_convrot_int8_te": True,
     "moss_blocks_to_swap": 20,
@@ -873,6 +899,7 @@ DEFAULT_SETTINGS = {
     "moss_neg_prompt": "",
     "moss_sample_steps_gen": 50,
     "moss_sample_cfg": 3.0,
+    "tagger_model": DEFAULT_TAGGER,
 }
 _settings_lock = threading.Lock()
 
@@ -896,6 +923,9 @@ def load_settings():
                                f"the old file was kept as training/{kept.name}.")
             except OSError as move_err:
                 console.append(f"⚠️ settings.json could not be read ({e}) or set aside ({move_err}). Defaults were loaded.")
+    settings["moss_caption_source"] = caption_source_labels(settings.get("moss_caption_source"))   # up to 1.18: one of three texts
+    if settings.get("tagger_model") not in TAGGERS:
+        settings["tagger_model"] = DEFAULT_TAGGER
     return settings
 
 def save_settings(settings_dict):
@@ -1059,56 +1089,62 @@ def caption_has_trigger(caption: str, trigger: str, natural_language: bool) -> b
     return trig in (t.lower() for t in split_tags(caption))
 
 
-def read_moss_captions(img: Path, source: str) -> List[Tuple[str, bool]]:
-    """The caption candidates of one image for a MOSS-Image run, as (text, is_natural_language), natural language first.
-    Tag captions keep sd-scripts' rule for .txt files: only the first line is the caption. A ToriiGate caption is used
-    whole, line breaks included. An empty or unreadable file counts as missing."""
+def read_moss_captions(img: Path, source) -> List[Tuple[str, bool]]:
+    """The caption candidates of one image for a MOSS-Image run, as (text, is_natural_language), in the order of
+    caption_files.CAPTION_KINDS (natural language first). See read_caption_kinds."""
+    return [(text, KIND[key].natural_language) for key, text in read_caption_kinds(img, caption_files.kinds_from(source))]
+
+
+def read_caption_kinds(img: Path, keys: List[str]) -> List[Tuple[str, str]]:
+    """(kind, text) for each of the chosen caption kinds this image has. Tag captions keep sd-scripts' rule for .txt
+    files: only the first line is the caption. A natural-language caption is used whole, line breaks included. An
+    empty or unreadable file counts as missing."""
     found = []
-    if source in (CAPTIONS_NL, CAPTIONS_BOTH):
-        nl = img.parent / (img.stem + NL_CAPTION_SUFFIX)
+    for key in keys:
+        f = caption_file(img, key)
         try:
-            text = nl.read_text(encoding="utf-8", errors="ignore").strip() if nl.is_file() else ""
+            text = f.read_text(encoding="utf-8", errors="ignore") if f.is_file() else ""
         except OSError:
             text = ""
+        text = text.strip() if KIND[key].natural_language else text.split("\n")[0].strip()
         if text:
-            found.append((text, True))
-    if source in (CAPTIONS_TAGS, CAPTIONS_BOTH):
-        txt = img.with_suffix(".txt")
-        try:
-            text = txt.read_text(encoding="utf-8", errors="ignore").split("\n")[0].strip() if txt.is_file() else ""
-        except OSError:
-            text = ""
-        if text:
-            found.append((text, False))
+            found.append((key, text))
     return found
 
 
-def build_moss_metadata(dataset_path, trigger_word: str, source: str) -> Tuple[dict, dict]:
+def build_moss_metadata(dataset_path, trigger_word: str, source) -> Tuple[dict, dict]:
     """sd-scripts metadata for a MOSS-Image run: {image path: {"caption": text or [candidates], "image_size": [w, h]}}.
 
-    sd-scripts' folder datasets read one caption file per image. A metadata file lets a run take its captions from
-    <name>.toriigate.txt, from <name>.txt, or from both: with both, each image carries two candidates, sd-scripts caches
-    the text-encoder output of each and picks one at random at every step. The trigger word is added here, to each
-    candidate that doesn't contain it yet, so no caption gets it twice.
+    sd-scripts' folder datasets read one caption file per image. A metadata file lets a run take its captions from any
+    of the caption files of caption_files.py (<name>.toriigate.txt, <name>.txt, <name>.joycaption.txt, …), or from
+    several: each image then carries one candidate per kind it has, sd-scripts caches the text-encoder output of each
+    and picks one at random at every step. The trigger word is added here, to each candidate that doesn't contain it
+    yet, so no caption gets it twice.
 
-    Returns (metadata, stats). stats["missing"] lists images with no usable caption for this source."""
-    if source not in MOSS_CAPTION_SOURCES:
-        raise ValueError(f"unknown caption source: {source!r}")
+    source: a list of caption kinds (keys or labels), or one of the three choices versions up to 1.18 had.
+    Returns (metadata, stats). stats["missing"] lists images with none of the chosen captions, stats["complete"]
+    counts images that have all of them, stats["lacking"][kind] lists images that train without that kind."""
+    keys = caption_files.kinds_from(source)
+    if not keys:
+        raise ValueError("no caption source chosen")
     path = Path(dataset_path)
     trigger = (trigger_word or "").strip()
     images = sorted(f for f in path.glob("*") if f.is_file() and f.suffix.lower() in VALID_IMAGE_EXTS)
     metadata: dict = {}
-    stats = {"images": len(images), "missing": [], "only_nl": [], "only_tags": [], "both": 0, "prefixed": 0, "candidates": 0}
+    stats = {"images": len(images), "kinds": keys, "missing": [], "complete": 0, "lacking": {k: [] for k in keys},
+             "prefixed": 0, "candidates": 0}
     for img in images:
-        found = read_moss_captions(img, source)
-        if not found:
+        by_kind = read_caption_kinds(img, keys)
+        if not by_kind:
             stats["missing"].append(img.name)
             continue
-        if source == CAPTIONS_BOTH:
-            if len(found) == 2:
-                stats["both"] += 1
-            else:
-                stats["only_nl" if found[0][1] else "only_tags"].append(img.name)
+        have = {k for k, _ in by_kind}
+        if len(have) == len(keys):
+            stats["complete"] += 1
+        for k in keys:
+            if k not in have:
+                stats["lacking"][k].append(img.name)
+        found = [(text, KIND[k].natural_language) for k, text in by_kind]
         captions = []
         for text, natural_language in found:
             if any(line.startswith(MOSS_CAPTION_SEPARATOR) for line in text.split("\n")):
@@ -1239,15 +1275,15 @@ def refresh_moss_metadata(run_dir: Path, dataset_toml: Path) -> str | None:
         subset = toml.load(str(dataset_toml))["datasets"][0]["subsets"][0]
         metadata_path, dataset_dir = Path(subset["metadata_file"]), subset["image_dir"]
         info = json.loads((Path(run_dir) / "run.json").read_text(encoding="utf-8"))
-        source = info.get("caption_source") or CAPTIONS_NL
+        source = info.get("caption_source") or CAPTIONS_NL    # a list of kinds; up to 1.18 one of three texts
         if not os.path.isdir(dataset_dir):
             return f"❌ Dataset folder not found: {dataset_dir}"
         metadata, stats = build_moss_metadata(dataset_dir, info.get("keyword", ""), source)
     except Exception as e:
         return f"❌ Could not rebuild this run's captions: {e}"
     if stats["missing"]:
-        return (f"❌ {len(stats['missing'])} image(s) have no caption for this run's caption source ({source}): "
-                f"{_examples(stats['missing'])}")
+        return (f"❌ {len(stats['missing'])} image(s) have no caption for this run's caption source "
+                f"({describe_caption_source(stats['kinds'])}): {_examples(stats['missing'])}")
     if not metadata:
         return f"❌ No images found in {dataset_dir}"
     try:
@@ -1880,9 +1916,9 @@ def _set_aside(path: Path, stem: str, manifest: dict) -> List[Tuple[Path, Path]]
             if not f.is_file() or f.name in (BUCKET_MANIFEST, DUP_CACHE):
                 continue
             base = f.name[:-4] if f.suffix.lower() == ".xmp" else None
-            nl_base = f.name[:-len(NL_CAPTION_SUFFIX)] if f.name.lower().endswith(NL_CAPTION_SUFFIX) else None
+            comp = companion_of(f.name)   # image.toriigate.txt, image.wd.txt, …: a model's caption of this image
             if (f.stem.casefold() == key or (base is not None and key in (base.casefold(), Path(base).stem.casefold()))
-                    or (nl_base is not None and nl_base.casefold() == key)):
+                    or (comp is not None and comp[0].casefold() == key)):
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest, n = dest_dir / f.name, 2
                 while dest.exists():
@@ -1966,10 +2002,12 @@ def report_duplicates(path: Path, set_aside: bool, manifest: dict | None = None)
                         console.append(f"   📝 {g['info'][g['keep']][0]} had no caption: copied {donor.name} to {keep_txt.name}.")
                     except OSError as e:
                         console.append(f"   ⚠️ Could not copy {donor.name} to {keep_txt.name}: {e}")
-            keep_nl = path / f"{g['keep']}{NL_CAPTION_SUFFIX}"
-            if not keep_nl.is_file():
+            for kind in COMPANION_KINDS:      # the captions the captioner's models wrote, each kind on its own
+                keep_nl = path / f"{g['keep']}{kind.suffix}"
+                if keep_nl.is_file():
+                    continue
                 by_size = sorted(g["drop"], key=lambda d: -(g["info"][d[0]][1] * g["info"][d[0]][2]))
-                nl_donor = next((path / f"{s}{NL_CAPTION_SUFFIX}" for s, _ in by_size if (path / f"{s}{NL_CAPTION_SUFFIX}").is_file()), None)
+                nl_donor = next((path / f"{s}{kind.suffix}" for s, _ in by_size if (path / f"{s}{kind.suffix}").is_file()), None)
                 if nl_donor is not None:
                     try:
                         shutil.copy2(nl_donor, keep_nl)
@@ -2262,99 +2300,42 @@ assert embedded_tags.BUCKET_MANIFEST == BUCKET_MANIFEST
 
 
 # ==========================================
-# TAGGER CLASS (WD14)
+# TAGGERS: see taggers.py (shared with tools/toriigate-captioner)
 # ==========================================
-class WDTagger:
-    def __init__(self):
-        self.model = None
-        self.tag_names = []
-        self.general_indexes = []
-        self.character_indexes = []
-        self.target_size = 448
-        self.model_dir = ROOT / "models" / "wd-eva02-large-tagger-v3"
-        self.model_path = self.model_dir / "model.onnx"
-        self.csv_path = self.model_dir / "selected_tags.csv"
-        self.kaomojis = KAOMOJIS
+class WDTagger(OnnxTagger):
+    """A tagger from taggers.py with its files under this app's models/ folder. The WD model by default: the name is
+    the one this class has always had."""
+    def __init__(self, key: str = DEFAULT_TAGGER):
+        super().__init__(key, ROOT / "models")
 
-    def load_model(self):
-        if self.model is not None:
-            return "Already loaded"
-            
-        if not self.model_path.exists() or not self.csv_path.exists():
-            raise FileNotFoundError(f"Model or CSV not found in {self.model_dir}.")
-
-        df = pd.read_csv(self.csv_path)
-        name_series = df["name"].map(lambda x: str(x).replace("_", " ") if pd.notna(x) and str(x) not in self.kaomojis else str(x))
-        self.tag_names = name_series.tolist()
-        self.general_indexes = list(np.where(df["category"] == 0)[0])
-        self.character_indexes = list(np.where(df["category"] == 4)[0])
-
-        providers = [
-            ('CUDAExecutionProvider', {
-                'device_id': 0,
-                'arena_extend_strategy': 'kNextPowerOfTwo',
-                'cudnn_conv_algo_search': 'EXHAUSTIVE',
-                'do_copy_in_default_stream': True,
-            }),
-            'CPUExecutionProvider',
-        ]
-        
-        self.model = rt.InferenceSession(str(self.model_path), providers=providers)
-        current_provider = self.model.get_providers()[0]
-        return "GPU (CUDA)" if "CUDA" in current_provider else "CPU (Slow Mode)"
-
-    def preprocess(self, image):
-        canvas = Image.new("RGBA", image.size, (255, 255, 255))
-        canvas.alpha_composite(image.convert("RGBA"))
-        image = canvas.convert("RGB")
-        max_dim = max(image.size)
-        pad_left = (max_dim - image.size[0]) // 2
-        pad_top = (max_dim - image.size[1]) // 2
-        padded_image = Image.new("RGB", (max_dim, max_dim), (255, 255, 255))
-        padded_image.paste(image, (pad_left, pad_top))
-        if max_dim != self.target_size:
-            padded_image = padded_image.resize((self.target_size, self.target_size), Image.BICUBIC)
-        image_array = np.asarray(padded_image, dtype=np.float32)
-        image_array = image_array[:, :, ::-1] # BGR
-        return np.expand_dims(image_array, axis=0)
-
-    def predict(self, image, gen_thresh, char_thresh):
-        image_array = self.preprocess(image)
-        input_name = self.model.get_inputs()[0].name
-        outputs = self.model.run(None, {input_name: image_array})
-        preds = outputs[0][0]
-        
-        general_tags = [self.tag_names[i] for i in self.general_indexes if i < len(preds) and preds[i] > gen_thresh]
-        char_tags = [self.tag_names[i] for i in self.character_indexes if i < len(preds) and preds[i] > char_thresh]
-        
-        general_tags = sorted(general_tags, key=lambda x: preds[self.tag_names.index(x)], reverse=True)
-
-        # Parentheses stay plain, e.g. "hatsune miku (cosplay)": sd-scripts feeds captions to the text encoder
-        # verbatim, and Forge/ComfyUI turn a prompt's \( back into ( before encoding. A \( in a caption would
-        # train on backslashes that never reach the model at generation time.
-        final_list = []
-        if char_tags: final_list.append(", ".join(char_tags))
-        if general_tags: final_list.append(", ".join(general_tags))
-        return ", ".join(final_list)
-
-    def unload_model(self):
-        import gc
-        import torch
-        if self.model is not None:
-            del self.model
-            self.model = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()    
 
 wd_tagger = WDTagger()
+_taggers = {DEFAULT_TAGGER: wd_tagger}
+
+
+def tagger_for(key: str) -> OnnxTagger:
+    if key not in TAGGERS:
+        raise ValueError(f"unknown tagger: {key!r}")
+    if key not in _taggers:
+        _taggers[key] = WDTagger(key)
+    return _taggers[key]
 
 # ==========================================
 # GUI EXECUTOR FUNCTIONS
 # ==========================================
 
-def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True):
-    
+def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER):
+    """Write <name>.txt, the tag caption training reads, for images that have none: from tags embedded in the image
+    where there are any, from the chosen tagger for the rest. (The captioner writes each model's captions to a file of
+    their own; here the result is the training caption whichever tagger made it.)"""
+    try:
+        tagger = tagger_for(tagger_model or DEFAULT_TAGGER)
+    except ValueError as e:
+        console.append(f"❌ Tagger Error: {e}")
+        yield console.text()
+        return
+    tagger_name = tagger.spec.short
+
     if not dataset_dir or not os.path.exists(dataset_dir):
         console.append("❌ Tagger Error: Dataset path invalid!")
         yield console.text()
@@ -2415,16 +2396,24 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
         else:
             console.append("ℹ️ No embedded tags found.")
         if not image_files:
-            console.append(f"✅ Tagging complete! From embedded tags: {from_embedded} | Skipped: {skipped} (WD tagger not needed)")
+            console.append(f"✅ Tagging complete! From embedded tags: {from_embedded} | Skipped: {skipped} ({tagger_name} not needed)")
             yield console.text()
             return
-        console.append(f"🏷️ {len(image_files)} image(s) without embedded tags go to the WD tagger.")
+        console.append(f"🏷️ {len(image_files)} image(s) without embedded tags go to the {tagger_name}.")
 
-    console.append(f"🏷️ Initializing WD-Tagger (Multi-threaded)...")
+    console.append(f"🏷️ Initializing {'WD-Tagger' if tagger.spec.key == 'wd' else tagger.spec.label} (Multi-threaded)...")
     yield console.text()
     
     try:
-        mode = wd_tagger.load_model()
+        if tagger.model is None and tagger.missing_files():
+            console.append(f"⬇ {tagger.spec.label} isn't in {tagger.model_dir} yet: downloading it from huggingface.co/{tagger.spec.repo} …")
+
+            def show(name, done, total):
+                console.replace_last_if(f"⬇ {name}: {done / 2**20:,.0f} / {total / 2**20:,.0f} MB", f"⬇ {name}:")
+            tagger.ensure_files(show)
+        if not tagger.spec.has_characters:
+            console.append(f"ℹ️ {tagger.spec.label} has general tags only: no character names, and the Character Tags Threshold isn't used.")
+        mode = tagger.load_model()
         console.append(f"🚀 Model loaded using: {mode}")
         console.append(f"⚙️ Processing {len(image_files)} images in 4 threads... (Skipped: {skipped})")
         yield console.text()
@@ -2438,7 +2427,7 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
             try:
                 with Image.open(img_path) as img:
                     upright = ImageOps.exif_transpose(img)  # tag what the photo actually shows
-                    tags = wd_tagger.predict(upright, gen_thresh, char_thresh)
+                    tags = tagger.predict(upright, gen_thresh, char_thresh)
                 with open(img_path.with_suffix('.txt'), 'w', encoding='utf-8') as f:
                     f.write(tags)
                 with lock:
@@ -2465,7 +2454,7 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
         console.append(f"❌ Critical Tagger Error: {str(e)}")
         
     finally:
-        wd_tagger.unload_model()
+        tagger.unload_model()
         console.append("🧹 VRAM cleared.")
         yield console.text()
 
@@ -2519,12 +2508,13 @@ def rename_dataset_sequential(dataset_dir: str) -> Generator[str, None, None]:
                 if cand.casefold() in stem_by_key:
                     return stem_by_key[cand.casefold()], len(cand)
             return None
-        if f.name.lower().endswith(NL_CAPTION_SUFFIX):  # image.toriigate.txt (natural-language caption)
-            base = f.name[:-len(NL_CAPTION_SUFFIX)]
-            st = stem_by_key.get(base.casefold())
-            return (st, len(base)) if st is not None else None
         st = stem_by_key.get(f.stem.casefold())
-        return (st, len(f.stem)) if st is not None else None
+        if st is not None:
+            return st, len(f.stem)
+        comp = companion_of(f.name)                    # image.toriigate.txt, image.wd.txt, … (a model's caption)
+        if comp is not None and comp[0].casefold() in stem_by_key:
+            return stem_by_key[comp[0].casefold()], len(comp[0])
+        return None
 
     moves = []  # (old, new)
     for d in folders:
@@ -2540,8 +2530,9 @@ def rename_dataset_sequential(dataset_dir: str) -> Generator[str, None, None]:
         if f.suffix.lower() == ".xmp":
             base = f.name[:-4]
             return base if base in targets else Path(base).stem
-        if f.name.lower().endswith(NL_CAPTION_SUFFIX):
-            return f.name[:-len(NL_CAPTION_SUFFIX)]
+        comp = companion_of(f.name)
+        if comp is not None and f.stem not in targets:
+            return comp[0]
         return f.stem
     blocked = [f for d in folders for f in sorted(d.iterdir())
                if f.is_file() and f not in moving and f.name != BUCKET_MANIFEST and stem_of(f) in targets]
@@ -2648,9 +2639,15 @@ def start_bucketing(dataset_dir, side_min, side_max, convert_other=True, set_asi
                       folder=dataset_dir)
 
 
-def start_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True):
+def start_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER):
     return start_tool("Auto-captioning", run_auto_tagging, dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded,
-                      folder=dataset_dir)
+                      tagger_model, folder=dataset_dir)
+
+
+def tagger_changed(tagger_model):
+    """Another tagger: its own suggested threshold, and the character threshold only if it has character tags."""
+    spec = TAGGERS.get(tagger_model) or TAGGERS[DEFAULT_TAGGER]
+    return gr.update(value=spec.general_threshold), gr.update(interactive=spec.has_characters)
 
 
 def start_inspect(dataset_dir, trigger_word):
@@ -2723,9 +2720,11 @@ def inspect_dataset(dataset_dir: str, trigger_word: str) -> Generator[str, None,
     stems = {f.stem for f in images} | {f.stem for f in media}  # a clip.txt next to clip.mp4 isn't an orphan
     keys = {s.casefold() for s in stems}
     all_txts = sorted(f for f in path.iterdir() if f.is_file() and f.suffix.lower() == ".txt")
-    nl_caps = [f for f in all_txts if f.name.lower().endswith(NL_CAPTION_SUFFIX)]   # ToriiGate captions, not tags
+    # The captioner's files (image.toriigate.txt, image.wd.txt, …) are not tag captions. A file that is exactly some
+    # image's .txt stays a tag caption even if its name ends like one of them.
+    nl_caps = [f for f in all_txts if f.stem.casefold() not in keys and companion_of(f.name) is not None]
     txts = [f for f in all_txts if f not in nl_caps]
-    nl_orphans = [f.name for f in nl_caps if f.name[:-len(NL_CAPTION_SUFFIX)].casefold() not in {s.casefold() for s in stems}]
+    nl_orphans = [f.name for f in nl_caps if companion_of(f.name)[0].casefold() not in keys]
     missing = [f.name for f in images if not f.with_suffix(".txt").is_file()]
     orphans = [f.name for f in txts if f.stem.casefold() not in keys]
     # Caption named Cat.txt for cat.png: Windows pairs them, Linux doesn't, and renaming tools may lose it.
@@ -2812,9 +2811,16 @@ def inspect_dataset(dataset_dir: str, trigger_word: str) -> Generator[str, None,
     flag(empty, f"⚠️ {len(empty)} empty caption(s): {_examples(empty)}")
     flag(orphans, f"⚠️ {len(orphans)} caption file(s) with no image: {_examples(orphans)}")
     if nl_caps:  # information, not a problem
-        out.append(f"ℹ️ {len(nl_caps) - len(nl_orphans)}/{len(images)} image(s) have a natural-language caption ({NL_CAPTION_SUFFIX}, from the ToriiGate captioner). "
-                   f"MOSS-Image runs can train on these; Anima runs read the .txt tag captions.")
-    flag(nl_orphans, f"⚠️ {len(nl_orphans)} natural-language caption(s) with no image: {_examples(nl_orphans)}")
+        per_kind = {}
+        for f in nl_caps:
+            if f.name not in nl_orphans:
+                per_kind[companion_of(f.name)[1].key] = per_kind.get(companion_of(f.name)[1].key, 0) + 1
+        for kind in COMPANION_KINDS:
+            if per_kind.get(kind.key):
+                what = "a natural-language caption" if kind.natural_language else "a tag caption"
+                out.append(f"ℹ️ {per_kind[kind.key]}/{len(images)} image(s) have {what} from the captioner ({kind.suffix}, {kind.name}).")
+        out.append("   MOSS-Image runs can train on these (Caption Source); Anima runs read the .txt tag captions.")
+    flag(nl_orphans, f"⚠️ {len(nl_orphans)} captioner file(s) with no image: {_examples(nl_orphans)}")
     flag(rotated, f"⚠️ {len(rotated)} image(s) have an EXIF rotation sd-scripts ignores — bucket them first: {_examples(rotated)}")
     flag(dup_tags, f"⚠️ {len(dup_tags)} caption(s) repeat a tag: {_examples(dup_tags)}")
     flag(multiline, f"⚠️ {len(multiline)} caption(s) have more than one line — training reads only the first line: {_examples(multiline)}")
@@ -2897,39 +2903,10 @@ def build_checkpoint_grid(run_dir: Path, max_rows: int = 40) -> Tuple[Path | Non
         name = cfg.get("output_name", "")
     except Exception:
         name = ""
-    with Image.open(next(iter(samples.values()))) as first:
-        aspect = first.height / first.width
-    cell_w = 256
-    cell_h = max(64, int(cell_w * aspect))
-    label_w, header_h, pad = 150, 32, 6
-    W = label_w + len(prompts) * (cell_w + pad) + pad
-    H = header_h + len(steps) * (cell_h + pad) + pad
-    grid = Image.new("RGB", (W, H), (24, 26, 33))
-    from PIL import ImageDraw, ImageFont
-    draw = ImageDraw.Draw(grid)
-    try:
-        font, small_font = ImageFont.load_default(size=18), ImageFont.load_default(size=13)
-    except TypeError:  # Pillow < 10.1
-        font = small_font = ImageFont.load_default()
-    for c, idx in enumerate(prompts):
-        draw.text((label_w + pad + c * (cell_w + pad), 8), f"prompt {idx + 1}", fill=(220, 220, 230), font=font)
-    for r, step in enumerate(steps):
-        y = header_h + pad + r * (cell_h + pad)
-        draw.text((10, y + 6), f"step {step}", fill=(235, 235, 245), font=font)
-        if name and (run_dir / f"{name}-step{step:08d}.safetensors").exists():
-            draw.text((10, y + 30), "LoRA saved", fill=(158, 206, 106), font=small_font)
-        for c, idx in enumerate(prompts):
-            p = samples.get((step, idx))
-            if p is None:
-                continue
-            try:
-                with Image.open(p) as im:
-                    thumb = ImageOps.contain(im.convert("RGB"), (cell_w, cell_h))
-                grid.paste(thumb, (label_w + pad + c * (cell_w + pad), y))
-            except Exception:
-                continue
-    out = run_dir / "checkpoint_grid.png"
-    grid.save(out)
+    saved = lambda step: bool(name) and (run_dir / f"{name}-step{step:08d}.safetensors").exists()
+    out = render_grid([(f"step {step}", "LoRA saved" if saved(step) else "") for step in steps],
+                      [f"prompt {idx + 1}" for idx in prompts],
+                      lambda r, c: samples.get((steps[r], prompts[c])), run_dir / "checkpoint_grid.png")
     return out, f"🧮 Checkpoint grid: {len(steps)} step(s) × {len(prompts)} prompt(s) → {out}"
 
 
@@ -2944,6 +2921,390 @@ def make_checkpoint_grid(trigger_word):
         path, msg = None, f"❌ Could not build the grid: {e}"
     console.append(msg)
     return (str(path) if path else gr.skip()), console.text()
+
+
+# ==========================================
+# PREVIEW GRID FROM A RUN'S SAVED LORAS
+# "Generate new grid" renders the prompts that are in the page now with every LoRA a run has saved, and lays the images
+# out as LoRAs × prompts. sd-scripts' own generation scripts do the rendering: they merge the LoRA into the model while
+# loading it, so each LoRA is one run of the script, with all prompts in one prompt file. Everything a grid is made of
+# goes to <run>/preview_grids/<YYYYmmdd_HHMMSS>/: the prompt file, the full-size images per LoRA, the log, grid.png.
+# ==========================================
+ANIMA_INFER_SCRIPT = TRAIN_DIR / "anima_minimal_inference.py"
+MOSS_INFER_SCRIPT = TRAIN_DIR / "moss_image_minimal_inference.py"
+# The previews made during Anima training use a flow shift of 3 (library/anima_train_utils.py); the generation
+# script's own default is 5. MOSS-Image uses 5 in both places.
+ANIMA_PREVIEW_FLOW_SHIFT = 3.0
+PREVIEW_GRID_MAX_LORAS = 40
+STEP_LORA_RE = re.compile(r"-step(\d{8})(-final)?\.safetensors$")   # "-final": an earlier final LoRA, kept by Train More
+
+
+class PreviewGridState:
+    """What the page needs to know about grid generation: the newest grid image, and the process to stop."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.version = 0
+        self.path: str | None = None
+        self.stop_requested = False
+        self.proc: subprocess.Popen | None = None
+
+    def publish(self, path: Path) -> None:
+        with self._lock:
+            self.path, self.version = str(path), self.version + 1
+
+    def snapshot(self) -> Tuple[int, str | None]:
+        with self._lock:
+            return self.version, self.path
+
+    def begin(self) -> None:
+        with self._lock:
+            self.stop_requested, self.proc = False, None
+
+    def set_proc(self, proc) -> None:
+        with self._lock:
+            self.proc = proc
+
+    def request_stop(self):
+        with self._lock:
+            self.stop_requested = True
+            return self.proc
+
+    def stopping(self) -> bool:
+        with self._lock:
+            return self.stop_requested
+
+
+preview_grid_state = PreviewGridState()
+
+
+def preview_script_for(model_family: str) -> Path:
+    return MOSS_INFER_SCRIPT if model_family == MODEL_MOSS else ANIMA_INFER_SCRIPT
+
+
+def run_training_config(run_dir: Path) -> dict | None:
+    try:
+        return toml.load(str(sorted((Path(run_dir) / "configs").glob("*_training.toml"))[0]))
+    except Exception:
+        return None
+
+
+def run_loras(run_dir: Path, cfg: dict) -> List[Tuple[str, str, Path]]:
+    """(folder name, label, file) for every LoRA a run has saved, in training order: step checkpoints, then the final one."""
+    run_dir, name = Path(run_dir), str(cfg.get("output_name") or "")
+    if not name:
+        return []
+    final = run_dir / f"{name}.safetensors"
+    try:
+        total = int(cfg.get("max_train_steps") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    steps: dict = {}
+    for f in run_dir.glob(f"{glob.escape(name)}-step*.safetensors"):
+        m = STEP_LORA_RE.search(f.name)
+        if m and f.name == f"{name}-step{m.group(1)}{m.group(2) or ''}.safetensors":
+            # A checkpoint saved on a run's last step holds the same weights as that run's final LoRA, which the
+            # trainer saves right after it without training in between: one image of such a pair is enough.
+            if int(m.group(1)) not in steps or not m.group(2):
+                steps[int(m.group(1))] = f
+    loras = []
+    for step, f in sorted(steps.items()):
+        if final.is_file() and total and step == total:
+            continue
+        loras.append((f"step{step:08d}", f"step {step}", f))
+    if final.is_file():
+        loras.append(("final", f"step {total} (final)" if total else "final", final))
+    return loras
+
+
+def build_preview_command(model_family: str, cfg: dict, lora: Path, prompts_file: Path, save_dir: Path) -> List[str]:
+    """One run of sd-scripts' generation script: this LoRA merged into the run's own model, every prompt of the file."""
+    cmd = [str(PORTABLE_PYTHON.resolve()), preview_script_for(model_family).resolve().as_posix(),
+           "--dit", str(cfg["pretrained_model_name_or_path"]), "--vae", str(cfg["vae"]),
+           "--text_encoder", str(cfg["text_encoder" if model_family == MODEL_MOSS else "qwen3"]),
+           "--lora_weight", Path(lora).resolve().as_posix(),
+           "--from_file", Path(prompts_file).resolve().as_posix(),
+           "--save_path", Path(save_dir).resolve().as_posix()]
+    if model_family == MODEL_MOSS:
+        # The memory options the run trained with, so that what fitted then fits now.
+        if cfg.get("convrot_int8"):
+            cmd.append("--convrot_int8")
+        if cfg.get("convrot_int8_text_encoder"):
+            cmd.append("--convrot_int8_text_encoder")
+        if int(cfg.get("blocks_to_swap") or 0) > 0:
+            cmd += ["--blocks_to_swap", str(int(cfg["blocks_to_swap"]))]
+        if int(cfg.get("text_encoder_blocks_to_swap") or 0) > 0:
+            # The text encoder didn't fit on the GPU for caching. The generation script can't stream its layers, so it
+            # encodes the prompts on the CPU instead: slower, but it's a handful of prompts.
+            cmd.append("--text_encoder_cpu")
+        if cfg.get("tokenizer_cache_dir"):
+            cmd += ["--tokenizer_cache_dir", str(cfg["tokenizer_cache_dir"])]
+    else:
+        cmd += ["--flow_shift", str(ANIMA_PREVIEW_FLOW_SHIFT)]
+        if cfg.get("vae_chunk_size"):
+            cmd += ["--vae_chunk_size", str(int(cfg["vae_chunk_size"]))]
+        if cfg.get("vae_disable_cache"):
+            cmd.append("--vae_disable_cache")
+    return cmd
+
+
+def kill_process_tree(proc) -> None:
+    try:
+        parent = psutil.Process(proc.pid)
+        family = parent.children(recursive=True) + [parent]
+    except psutil.NoSuchProcess:
+        return
+    for p in family:
+        try: p.terminate()
+        except psutil.NoSuchProcess: pass
+    _, alive = psutil.wait_procs(family, timeout=3)
+    for p in alive:
+        try: p.kill()
+        except psutil.NoSuchProcess: pass
+
+
+def run_preview_process(cmd: List[str], log_path: Path) -> int | None:
+    """Run one generation process to its end, copying its output to the log file and the console.
+    Returns its exit code, or None if it was stopped. Output goes through a file, as with the trainer: a pipe
+    that nobody reads any more (the app was closed) would leave the process hanging on a full buffer."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    offset = log_path.stat().st_size if log_path.exists() else 0
+    env = dict(build_train_env(), PYTHONUNBUFFERED="1")
+    with open(log_path, "ab") as handle:
+        proc = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                cwd=str(TRAIN_DIR.resolve()), env=env, **DETACH_KWARGS)
+    preview_grid_state.set_proc(proc)
+    stopped = False
+
+    def chunks():
+        nonlocal stopped
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            while True:
+                data = f.read(65536)
+                if data:
+                    yield data
+                    continue
+                if proc.poll() is not None:
+                    rest = f.read()
+                    if rest:
+                        yield rest
+                    return
+                if preview_grid_state.stopping() and not stopped:
+                    stopped = True
+                    kill_process_tree(proc)
+                time.sleep(0.25)
+
+    try:
+        for line in iter_log_lines(chunks()):
+            if line:
+                console.add_process_line(line)
+    finally:
+        if proc.poll() is None:      # the tool thread is going down with an error: don't leave the model in VRAM
+            kill_process_tree(proc)
+        preview_grid_state.set_proc(None)
+    return None if (stopped or preview_grid_state.stopping()) else proc.returncode
+
+
+def render_grid(rows: List[Tuple[str, str]], columns: List[str], cell, out: Path, cell_w: int = 256,
+                footer: List[str] | None = None) -> Path:
+    """Draw a grid image: one row per (label, note), one column per header, `cell(row, column)` -> image path or None."""
+    from PIL import ImageDraw, ImageFont
+    aspect = 1.0
+    for r in range(len(rows)):
+        first = next((cell(r, c) for c in range(len(columns)) if cell(r, c) is not None), None)
+        if first is not None:
+            with Image.open(first) as im:
+                aspect = im.height / im.width
+            break
+    cell_h = max(64, int(cell_w * aspect))
+    label_w, header_h, pad, line_h = 150, 32, 6, 20
+    footer = list(footer or [])
+    W = label_w + len(columns) * (cell_w + pad) + pad
+    H = header_h + len(rows) * (cell_h + pad) + pad + (len(footer) * line_h + pad if footer else 0)
+    grid = Image.new("RGB", (W, H), (24, 26, 33))
+    draw = ImageDraw.Draw(grid)
+    try:
+        font, small_font = ImageFont.load_default(size=18), ImageFont.load_default(size=13)
+    except TypeError:  # Pillow < 10.1
+        font = small_font = ImageFont.load_default()
+    for c, header in enumerate(columns):
+        draw.text((label_w + pad + c * (cell_w + pad), 8), header, fill=(220, 220, 230), font=font)
+    for r, (label, note) in enumerate(rows):
+        y = header_h + pad + r * (cell_h + pad)
+        draw.text((10, y + 6), label, fill=(235, 235, 245), font=font)
+        if note:
+            draw.text((10, y + 30), note, fill=(158, 206, 106), font=small_font)
+        for c in range(len(columns)):
+            p = cell(r, c)
+            if p is None:
+                continue
+            try:
+                with Image.open(p) as im:
+                    thumb = ImageOps.contain(im.convert("RGB"), (cell_w, cell_h))
+                grid.paste(thumb, (label_w + pad + c * (cell_w + pad), y))
+            except Exception:
+                continue
+    y = header_h + pad + len(rows) * (cell_h + pad)
+    for i, text in enumerate(footer):
+        draw.text((10, y + i * line_h), text, fill=(170, 175, 190), font=small_font)
+    grid.save(out)
+    return out
+
+
+def preview_grid_footer(prompt_lines: List[str], width_chars: int) -> List[str]:
+    """What the columns are: each prompt (cut to the grid's width) and the settings every image shares."""
+    lines = []
+    for i, line in enumerate(prompt_lines):
+        text = f"prompt {i + 1}: {line.split(' --')[0].strip()}"
+        lines.append(text if len(text) <= width_chars else text[:max(1, width_chars - 1)] + "…")
+    return lines
+
+
+def generate_preview_grid(run_dir: Path, model_family: str, cfg: dict, loras: List[Tuple[str, str, Path]],
+                          prompts_file: Path, out_dir: Path, settings_note: str) -> Generator[str, None, None]:
+    prompt_lines = [l.strip() for l in Path(prompts_file).read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    log_path = out_dir / "generate.log"
+    cell_w = 384
+    columns = [f"prompt {i + 1}" for i in range(len(prompt_lines))]
+    grid_w_chars = max(40, (150 + len(columns) * (cell_w + 6)) // 8)
+    footer = preview_grid_footer(prompt_lines, grid_w_chars) + [settings_note.replace("×", "x")]   # the built-in font has no ×
+    rows: List[Tuple[str, str]] = []
+    images: List[List[Path]] = []
+    partials: List[Path] = []
+    failed = 0
+    started = time.time()
+    for i, (folder, label, lora) in enumerate(loras, 1):
+        if preview_grid_state.stopping():
+            break
+        save_dir = out_dir / folder
+        console.append(f"🎨 [{i}/{len(loras)}] {label}: {len(prompt_lines)} image(s) with {lora.name}")
+        code = run_preview_process(build_preview_command(model_family, cfg, lora, prompts_file, save_dir), log_path)
+        if code is None:
+            break
+        # The script names each image <time, to the millisecond>_<seed>.png and saves them in the order of the prompt file.
+        made = sorted(save_dir.glob("*.png")) if save_dir.is_dir() else []
+        if code != 0 or len(made) != len(prompt_lines):
+            failed += 1
+            reason = f"the generation script ended with exit code {code}" if code != 0 else \
+                f"it saved {len(made)} image(s) for {len(prompt_lines)} prompt(s), so they can't be matched to their prompts"
+            console.append(f"❌ {label}: no row in the grid, {reason}. Its full output is in {log_path}")
+            if not rows:
+                # Nothing has worked yet: the models, the VRAM or the settings are the problem, and every other LoRA
+                # would spend the same minutes failing the same way.
+                console.append("🛑 The first LoRA failed, so the others were not tried.")
+                break
+            continue
+        rows.append((label.replace(" (final)", ""), "final LoRA" if folder == "final" else ""))
+        images.append(made)
+        partial = out_dir / f"grid_{len(rows):02d}.png"
+        render_grid(rows, columns, lambda r, c: images[r][c], partial, cell_w=cell_w, footer=footer)
+        preview_grid_state.publish(partial)
+        partials.append(partial)
+        for old in partials[:-2]:      # the page may still be loading the one before this
+            old.unlink(missing_ok=True)
+        del partials[:-2]
+        yield label
+    took = time.time() - started
+    stopped = preview_grid_state.stopping()
+    if rows:
+        final_grid = out_dir / "grid.png"
+        render_grid(rows, columns, lambda r, c: images[r][c], final_grid, cell_w=cell_w, footer=footer)
+        preview_grid_state.publish(final_grid)
+        for old in partials:
+            old.unlink(missing_ok=True)
+        state = "stopped early: " if stopped else ""
+        duration = f"{took / 60:.1f} min" if took >= 90 else f"{took:.0f} s"
+        console.append(f"🧮 Preview grid {state}{len(rows)} LoRA(s) × {len(columns)} prompt(s) in {duration} → {final_grid}"
+                       + (f" ({failed} LoRA(s) failed)" if failed else ""))
+        console.append(f"   Full-size images: {out_dir}")
+    elif stopped:
+        console.append("🛑 Grid generation stopped before the first LoRA finished.")
+    yield "done"
+
+
+def whole_number(value, default: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def start_preview_grid(trigger_word, pos, neg, w, h, s_steps_gen, s_cfg, s_seed, moss_neg="", moss_s_steps_gen=50, moss_s_cfg=3.0):
+    """Button: render the page's prompts with every LoRA the keyword's run has saved, as a background job."""
+    def say(msg):
+        console.append(msg)
+        return console.text()
+
+    if training_manager.is_running():
+        return say("⚠️ Training is using the GPU. Let it finish or 💾 Halt & Save it, then generate the grid.")
+    busy = tool_runner.busy()
+    if busy:
+        return say(f"⚠️ {busy} is still running; wait for it to finish.")
+    run_dir = run_dir_for_keyword(trigger_word)
+    if run_dir is None:
+        return say(f"ℹ️ No runs for '{project_folder_name(trigger_word)}' yet.")
+    cfg = run_training_config(run_dir)
+    if cfg is None:
+        return say(f"❌ {run_dir} has no training config to read the run's models from.")
+    model_family = run_model_family(run_dir, cfg)
+    loras = run_loras(run_dir, cfg)
+    if not loras:
+        return say(f"ℹ️ {run_dir.parent.name}/{run_dir.name} hasn't saved a LoRA yet.")
+    script = preview_script_for(model_family)
+    if not script.is_file():
+        return say(f"❌ sd-scripts' generation script is missing: {script}")
+    missing = [str(cfg.get(k)) for k in model_file_keys(model_family) if not cfg.get(k) or not Path(str(cfg[k])).exists()]
+    if missing:
+        return say("❌ The models this run was trained on are no longer where they were: " + ", ".join(missing))
+    if not torch.cuda.is_available():
+        return say("❌ PyTorch can't see an NVIDIA GPU, which generating images needs.")
+
+    is_moss = model_family == MODEL_MOSS
+    multiple = 16 if is_moss else 32          # what each generation script accepts
+    width, height = whole_number(w, 1024), whole_number(h, 1024)
+    fitted = [max(256, v - v % multiple) for v in (width, height)]
+    steps = max(1, whole_number(moss_s_steps_gen if is_moss else s_steps_gen, 50 if is_moss else 30))
+    try:
+        cfg_scale = float(moss_s_cfg if is_moss else s_cfg)
+    except (TypeError, ValueError):
+        cfg_scale = 3.0 if is_moss else 4.0
+    seed = whole_number(s_seed, 42)
+    negative = moss_neg if is_moss else neg
+
+    if len(loras) > PREVIEW_GRID_MAX_LORAS:
+        console.append(f"ℹ️ {len(loras)} LoRAs saved: the grid uses the newest {PREVIEW_GRID_MAX_LORAS}.")
+        loras = loras[-PREVIEW_GRID_MAX_LORAS:]
+    out_dir = new_run_dir(run_dir / "preview_grids")     # <time>, or <time>_2 for a second grid within the same second
+    out_dir.mkdir(parents=True)
+    prompts_file = create_sample_prompts(str(cfg.get("output_name") or "grid"), trigger_word or "", pos, negative, fitted[0], fitted[1],
+                                         steps, cfg_scale, seed, out_dir, model_family=model_family)
+    n_prompts = len([l for l in Path(prompts_file).read_text(encoding="utf-8").splitlines() if l.strip()])
+    settings_note = f"{model_family} · {fitted[0]}×{fitted[1]} · {steps} steps · CFG {cfg_scale:g} · seed {seed}"
+
+    preview_grid_state.begin()
+    refused = tool_runner.start(PREVIEW_GRID_TOOL, generate_preview_grid, run_dir, model_family, cfg, loras, Path(prompts_file),
+                                out_dir, settings_note)
+    if refused:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return say(refused)
+    console.append(f"🎨 Generating a preview grid for {run_dir.parent.name}/{run_dir.name}: {len(loras)} LoRA(s) × {n_prompts} prompt(s), "
+                   f"{settings_note}")
+    if fitted != [width, height]:
+        console.append(f"   Size {width}×{height} isn't a multiple of {multiple} on both sides, which {model_family} generation needs: using {fitted[0]}×{fitted[1]}.")
+    console.append("   Each LoRA is one load of the model, then its images. The grid in the Checkpoint Grid tab grows row by row; ⏹ Stop ends it.")
+    return console.text()
+
+
+def stop_preview_grid():
+    if tool_runner.busy() != PREVIEW_GRID_TOOL:
+        console.append("ℹ️ No preview grid is being generated.")
+        return console.text()
+    proc = preview_grid_state.request_stop()
+    console.append("🛑 Stopping grid generation… (the rows already made are kept)")
+    if proc is not None:
+        kill_process_tree(proc)
+    return console.text()
 
 
 def loss_frame(points: List[Tuple[int, float]], max_points: int = 600) -> pd.DataFrame:
@@ -3148,8 +3509,13 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
         te_swap = whole("Text Encoder Block Swap", moss_te_blocks_to_swap or 0, 0)
         if te_swap is not None and te_swap > MOSS_TE_LAYERS:
             input_errors.append(f"❌ Text Encoder Block Swap can be at most {MOSS_TE_LAYERS} (it is {te_swap}).")
-        if moss_caption_source not in MOSS_CAPTION_SOURCES:
-            input_errors.append(f"❌ Unknown caption source: {moss_caption_source!r}.")
+        try:
+            caption_kinds = caption_files.kinds_from(moss_caption_source)
+            if not caption_kinds:
+                input_errors.append("❌ Caption Source: tick at least one kind of caption to train on.")
+        except ValueError as e:
+            caption_kinds = []
+            input_errors.append(f"❌ {str(e)[0].upper()}{str(e)[1:]}.")
     try:
         if float(lr) <= 0:
             raise ValueError
@@ -3195,15 +3561,18 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
             # Check for missing text files (captions)
             if is_moss:
                 try:
-                    moss_metadata, moss_stats = build_moss_metadata(dataset_path, trigger_word, moss_caption_source)
+                    moss_metadata, moss_stats = build_moss_metadata(dataset_path, trigger_word, caption_kinds) if caption_kinds else ({}, {"missing": []})
                 except Exception as e:
                     dataset_errors.append(f"❌ Could not read the captions: {e}")
                     moss_stats = {"missing": []}
                 if moss_stats["missing"]:
-                    need = {CAPTIONS_NL: f"a {NL_CAPTION_SUFFIX} caption — write them with start_captioner.bat (the ToriiGate captioner), "
-                                         f"or choose another Caption Source",
-                            CAPTIONS_TAGS: "a .txt caption. Please use the 'Auto-Caption Dataset' tool first",
-                            CAPTIONS_BOTH: f"any caption (neither .txt nor {NL_CAPTION_SUFFIX})"}[moss_caption_source]
+                    if caption_kinds == ["tags"]:
+                        need = "a .txt caption. Please use the 'Auto-Caption Dataset' tool first"
+                    elif len(caption_kinds) == 1:
+                        need = (f"a {KIND[caption_kinds[0]].suffix} caption — write them with start_captioner.bat "
+                                f"(model: {KIND[caption_kinds[0]].name}), or choose another Caption Source")
+                    else:
+                        need = "any caption (none of " + ", ".join(KIND[k].suffix for k in caption_kinds) + ")"
                     dataset_errors.append(f"❌ Error: Found {len(moss_stats['missing'])} images without {need}: {_examples(moss_stats['missing'])}")
             else:
                 missing_captions = [img.name for img in image_files if not img.with_suffix('.txt').exists()]
@@ -3266,12 +3635,14 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
     if is_moss:
         add_prefix = False  # the trigger word is already in the captions of the metadata file, where it was missing
         n_cands = moss_stats["candidates"]
-        console.append(f"📝 Captions: {moss_caption_source} — {len(moss_metadata)} images, {n_cands} caption(s)")
-        if moss_caption_source == CAPTIONS_BOTH:
-            console.append(f"   {moss_stats['both']} image(s) have both captions and alternate between them at random; each caption is encoded and cached.")
-            for label, names in (("natural-language", moss_stats["only_nl"]), ("tag", moss_stats["only_tags"])):
+        console.append(f"📝 Captions: {describe_caption_source(caption_kinds)} — {len(moss_metadata)} images, {n_cands} caption(s)")
+        if len(caption_kinds) > 1:
+            every = "both captions" if len(caption_kinds) == 2 else f"all {len(caption_kinds)} captions"
+            console.append(f"   {moss_stats['complete']} image(s) have {every} and alternate between them at random; each caption is encoded and cached.")
+            for kind in caption_kinds:
+                names = moss_stats["lacking"][kind]
                 if names:
-                    console.append(f"   ⚠️ {len(names)} image(s) have only a {label} caption and always train on it: {_examples(names)}")
+                    console.append(f"   ⚠️ {len(names)} image(s) have no {KIND[kind].suffix} caption and train on what they have: {_examples(names)}")
         if trigger_word.strip():
             if moss_stats["prefixed"] == 0:
                 console.append(f"ℹ️ Every caption already contains '{trigger_word.strip()}', so it isn't added a second time.")
@@ -3322,7 +3693,7 @@ def start_training(trigger_word, dataset_path, dit_p, qwen_p, vae_p, rank, lr, o
                             "tokenizer_dir": (moss_tokenizer_dir or "").strip()}
             training_toml = create_training_toml(project_name, project_configs_dir, run_dir, rank, lr, optimizer, t_steps, save_steps, sample_steps, models, prompt_path, train_seed, batch_size, grad_acc, halt_file, save_resume_state, blocks_to_swap, network_alpha,
                                                  model_family=MODEL_MOSS, moss=moss_options)
-            run_info["caption_source"] = moss_caption_source
+            run_info["caption_source"] = caption_kinds
         else:
             models = {"dit_path": dit_p, "qwen_path": qwen_p, "vae_path": vae_p}
             dataset_toml = create_dataset_toml(project_name, dataset_path, trigger_word, base_res, max_bucket, project_configs_dir, t_steps, batch_size, grad_acc, add_prefix=add_prefix)
@@ -3475,14 +3846,18 @@ def poll_ui(seen):
     pause_label = "▶ Continue" if snap["state"] == "paused" else "⏸ Pause"
 
     loss_version, losses = training_manager.loss_snapshot()
+    grid_version, grid_path = preview_grid_state.snapshot()
 
     log_out = text if seen.get("log") != version else gr.skip()
     gallery_out = images if seen.get("gallery") != gallery_sig else gr.skip()
     status_out = status if seen.get("status") != status else gr.skip()
     pause_out = gr.update(value=pause_label) if seen.get("pause") != pause_label else gr.skip()
     loss_out = loss_frame(losses) if seen.get("loss") != loss_version else gr.skip()
-    return log_out, gallery_out, status_out, pause_out, loss_out, {"log": version, "gallery": gallery_sig, "status": status,
-                                                                   "pause": pause_label, "loss": loss_version}
+    # A grid being generated grows row by row; a tab opened later gets the newest one made since the app started.
+    grid_out = grid_path if grid_path and seen.get("grid") != grid_version and Path(grid_path).exists() else gr.skip()
+    return log_out, gallery_out, status_out, pause_out, loss_out, grid_out, {"log": version, "gallery": gallery_sig, "status": status,
+                                                                             "pause": pause_label, "loss": loss_version,
+                                                                             "grid": grid_version}
 
 def handle_optimizer_change(opt, current_lr, saved_adam_lr):
     if opt == "Prodigy": return "1.0", current_lr
@@ -3579,9 +3954,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
                         value=cs.get("save_resume_state", True),
                     )
                 with gr.Group(visible=moss_ui) as moss_options_box:
-                    moss_caption_input = gr.Dropdown(
-                        label="Caption Source (MOSS-Image was trained on natural-language captions; start_captioner.bat writes them)",
-                        choices=MOSS_CAPTION_SOURCES, value=cs.get("moss_caption_source", CAPTIONS_NL),
+                    moss_caption_input = gr.CheckboxGroup(
+                        label="Caption Source — tick one or more; with several, one is picked at random at each step "
+                              "(MOSS-Image was trained on natural-language captions; start_captioner.bat writes every kind but .txt)",
+                        choices=MOSS_CAPTION_LABELS, value=caption_source_labels(cs.get("moss_caption_source")),
                     )
                     with gr.Row():
                         moss_int8_input = gr.Checkbox(label="ConvRot INT8 DiT (half the VRAM for the weights)", value=cs.get("moss_convrot_int8", True))
@@ -3622,6 +3998,9 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
             # --- AUTO CAPTION ---
             with gr.Group():
                 gr.Markdown("### Auto-Caption Dataset")
+                tagger_model_input = gr.Dropdown(
+                    label="Tagger (for images without embedded tags; downloaded on first use)",
+                    choices=list(taggers.choices()), value=cs.get("tagger_model", DEFAULT_TAGGER))
                 with gr.Row():
                     tagger_gen_thresh = gr.Slider(0.0, 1.0, value=cs.get("tagger_gen_thresh", 0.35), step=0.01, label="General Tags Threshold")
                     tagger_char_thresh = gr.Slider(0.0, 1.0, value=cs.get("tagger_char_thresh", 0.85), step=0.01, label="Character Tags Threshold")
@@ -3629,7 +4008,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
                     tagger_btn = gr.Button("Create .txt captions", variant="secondary")        
                     tagger_overwrite = gr.Checkbox(label="Overwrite existing .txt", value=cs.get("tagger_overwrite", False)) 
                 use_embedded_input = gr.Checkbox(
-                    label="Use tags embedded in the images first (Grabber / exiftool / Windows keywords), WD tagger for the rest",
+                    label="Use tags embedded in the images first (Grabber / exiftool / Windows keywords), the tagger for the rest",
                     value=cs.get("use_embedded_tags", True),
                 )
                 with gr.Row():
@@ -3641,7 +4020,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
                     preview_gallery = gr.Gallery(label="Previews", columns=2, rows=2, height=GALLERY_HEIGHT, object_fit="contain")
                 with gr.Tab("Checkpoint Grid"):
                     grid_btn = gr.Button("🧮 Build grid for this keyword's run (steps × prompts)", variant="secondary")
-                    grid_image = gr.Image(label="Checkpoint Grid", type="filepath", height=GALLERY_HEIGHT - 50, interactive=False)
+                    with gr.Row():
+                        gen_grid_btn = gr.Button("🎨 Generate new grid: the prompts below × every saved LoRA", variant="secondary", scale=4)
+                        stop_grid_btn = gr.Button("⏹ Stop", variant="secondary", scale=1, min_width=80)
+                    grid_image = gr.Image(label="Checkpoint Grid", type="filepath", height=GALLERY_HEIGHT - 100, interactive=False)
                 with gr.Tab("Loss"):
                     loss_plot = gr.LinePlot(value=loss_frame([]), x="step", y="avg_loss", title="Moving-average training loss",
                                             x_title="step", y_title="avg loss", height=GALLERY_HEIGHT - 40)
@@ -3678,7 +4060,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     all_settings_list = training_inputs + [
         side_min_input, side_max_input, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite, save_resume_state_input,
         blocks_swap_input, convert_other_input, use_embedded_input, dup_aside_input, alpha_input,
-    ] + moss_inputs
+    ] + moss_inputs + [tagger_model_input]
     assert len(all_settings_list) == len(DEFAULT_SETTINGS), "settings keys and UI components are out of sync"
 
     def load_state_on_refresh():
@@ -3696,7 +4078,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     # the button handlers, so a refreshed (or newly opened) tab picks up whatever is running.
     poll_seen = gr.State(value=None)
     poll_timer = gr.Timer(POLL_INTERVAL)
-    poll_outputs = [output_log, preview_gallery, status_md, pause_btn, loss_plot, poll_seen]
+    poll_outputs = [output_log, preview_gallery, status_md, pause_btn, loss_plot, grid_image, poll_seen]
     ui.load(fn=poll_ui, inputs=[poll_seen], outputs=poll_outputs)
     poll_timer.tick(fn=poll_ui, inputs=[poll_seen], outputs=poll_outputs, show_progress="hidden", concurrency_limit=None)
 
@@ -3709,7 +4091,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     # Bucketing, tagging and inspection run as background jobs (refresh-safe); progress shows in the log.
     crop_btn.click(fn=start_bucketing, inputs=[dataset_path, side_min_input, side_max_input, convert_other_input, dup_aside_input], outputs=[output_log])
     open_ds_btn.click(fn=open_dataset_folder_ui, inputs=[dataset_path], outputs=[output_log])
-    tagger_btn.click(fn=start_tagging, inputs=[dataset_path, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite, use_embedded_input], outputs=[output_log])
+    tagger_btn.click(fn=start_tagging, inputs=[dataset_path, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite, use_embedded_input,
+                                               tagger_model_input], outputs=[output_log])
+    tagger_model_input.input(fn=tagger_changed, inputs=[tagger_model_input], outputs=[tagger_gen_thresh, tagger_char_thresh],
+                             show_progress="hidden")
     rename_btn.click(fn=start_rename, inputs=[dataset_path], outputs=[output_log])
     inspect_btn.click(fn=start_inspect, inputs=[dataset_path, trigger_word], outputs=[output_log])
     
@@ -3722,6 +4107,10 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     extend_btn.click(fn=extend_training, inputs=[trigger_word, steps_input], outputs=output_log)
     folder_btn.click(fn=open_output_folder, inputs=[trigger_word], outputs=output_log)
     grid_btn.click(fn=make_checkpoint_grid, inputs=[trigger_word], outputs=[grid_image, output_log])
+    gen_grid_btn.click(fn=start_preview_grid, outputs=[output_log],
+                       inputs=[trigger_word, pos_prompt, neg_prompt, width_input, height_input, sample_steps_gen_input, sample_cfg_input,
+                               sample_seed_input, moss_neg_prompt, moss_sample_steps_input, moss_sample_cfg_input])
+    stop_grid_btn.click(fn=stop_preview_grid, outputs=[output_log])
 
 if __name__ == "__main__":
      # allowed_paths: previews and the checkpoint grid live under training/output; without this Gradio refuses

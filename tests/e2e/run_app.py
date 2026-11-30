@@ -1,4 +1,5 @@
-"""Start the real app.py with torch stubbed, U2Net replaced and the trainer command swapped for fake_trainer.py.
+"""Start the real app.py with torch stubbed, U2Net replaced, the trainer command swapped for fake_trainer.py and the
+preview-grid generation command for fake_infer.py.
 usage: run_app.py <app.py inside a test tree> <port>"""
 import sys
 import types
@@ -21,8 +22,16 @@ def fake_cmd(training_toml, dataset_toml, extra_args=(), script=None):
             "--fake_script", Path(script).name if script else "", *extra_args]
 
 
+def fake_preview_cmd(model_family, cfg, lora, prompts_file, save_dir):
+    """fake_infer.py in place of sd-scripts' generation scripts; the real command is kept for the test to read."""
+    real = REAL_PREVIEW_CMD(model_family, cfg, lora, prompts_file, save_dir)
+    return [sys.executable, str(HERE / "fake_infer.py"), "--real_script", Path(real[1]).name, *real[2:]]
+
+
 g = {"__name__": "app", "__file__": str(APP), "__fake_cmd__": fake_cmd}
 exec(compile(src, str(APP), "exec"), g)
+REAL_PREVIEW_CMD = g["build_preview_command"]
+g["build_preview_command"] = fake_preview_cmd
 g["smart_cropper"].load_model = lambda: "FAKE (no U2Net in tests)"
 g["smart_cropper"].process_image = lambda img, tw, th: __import__("cv2").resize(img, (tw, th))
 # same file-serving rule as the real launch: previews and the grid live under training/output

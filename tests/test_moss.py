@@ -67,8 +67,9 @@ check("both: the trigger is added only where it's missing (word match in sentenc
 check("both: images with one kind of caption train on that one", caps["c.png"] == "trig, 1girl, sitting"
       and caps["d.webp"] == "trig, A cat sleeps on a windowsill, striking a pose.", (caps["c.png"], caps["d.webp"]))
 check("a trigger inside another word doesn't count as present ('trig' in 'striking')", caps["d.webp"].startswith("trig, "))
-check("both: the report names the images that have only one kind", stats["both"] == 2 and stats["only_tags"] == ["c.png"]
-      and stats["only_nl"] == ["d.webp"] and stats["missing"] == [] and stats["candidates"] == 6 and stats["prefixed"] == 4, stats)
+check("both: the report names the images that have only one kind", stats["complete"] == 2 and stats["lacking"]["toriigate"] == ["c.png"]
+      and stats["lacking"]["tags"] == ["d.webp"] and stats["missing"] == [] and stats["candidates"] == 6 and stats["prefixed"] == 4
+      and stats["kinds"] == ["toriigate", "tags"], stats)
 check("image sizes are recorded as stored (width, height)", meta[(ds / "b.jpg").resolve().as_posix()]["image_size"] == [768, 512])
 
 meta, stats = g["build_moss_metadata"](str(ds), "trig", NL)
@@ -161,13 +162,14 @@ check("dataset config: a metadata subset of the dataset folder, multi-line capti
       Path(sub["image_dir"]) == ds.resolve() and Path(sub["metadata_file"]).parent == run / "configs" and sub["enable_multiline_caption"] is True
       and "caption_prefix" not in sub and "caption_extension" not in sub and sub["num_repeats"] == 75, sub)
 check("the run's dataset folder is found from its config (training ⇄ tool interlock)", g["run_dataset_dir"](run) == ds.resolve(), g["run_dataset_dir"](run))
-check("the log reports the caption mix", "2 image(s) have both captions" in out and "only a natural-language caption" in out and "d.webp" in out
-      and "only a tag caption" in out and "c.png" in out, [l for l in out.splitlines() if "caption" in l])
+check("the log reports the caption mix", "📝 Captions: ToriiGate (.toriigate.txt) + Tags (.txt) — 4 images, 6 caption(s)" in out
+      and "2 image(s) have both captions" in out and "1 image(s) have no .toriigate.txt caption and train on what they have: c.png" in out
+      and "1 image(s) have no .txt caption and train on what they have: d.webp" in out, [l for l in out.splitlines() if "caption" in l])
 prompts = next((run / "configs").glob("*_prompts.txt")).read_text(encoding="utf-8").splitlines()
 check("previews: MOSS-Image's own steps/CFG, no negative prompt when its field is empty (Anima's negative isn't used)",
       prompts == ["trig, a portrait --w 1024 --h 1024 --l 3.0 --s 50 --d 42", "trig in the rain --w 1024 --h 1024 --l 3.0 --s 50 --d 42"], prompts)
 info = json.loads((run / "run.json").read_text(encoding="utf-8"))
-check("run.json records the model and the caption source", info["model_family"] == MOSS and info["caption_source"] == BOTH, info)
+check("run.json records the model and the caption source", info["model_family"] == MOSS and info["caption_source"] == ["toriigate", "tags"], info)
 
 out = start("opts", moss_dit_p=str(moss_dit_int8), moss_te_p=str(moss_te_bf16), moss_convrot_int8=False, moss_convrot_int8_te=False,
             moss_blocks_to_swap=0, moss_te_blocks_to_swap=28, moss_neg="blurry", moss_s_steps_gen=20, moss_s_cfg=4.5,
@@ -273,12 +275,13 @@ check("a tokenizer folder that doesn't exist is reported", "Tokenizer folder not
 defaults = g["DEFAULT_SETTINGS"]
 keys = list(defaults)
 check("MOSS-Image settings come after every earlier key (settings are matched to UI components by position)",
-      keys.index("model_family") == keys.index("network_alpha") + 1 and all(k.startswith("moss_") for k in keys[keys.index("model_family") + 1:]), keys[-15:])
+      keys.index("model_family") == keys.index("network_alpha") + 1 and all(k.startswith("moss_") for k in keys[keys.index("model_family") + 1:-1])
+      and keys[-1] == "tagger_model", keys[-16:])
 check("defaults: Anima stays the model; MOSS-Image starts with INT8 files, block swap 20 and the official preview settings",
       defaults["model_family"] == ANIMA and defaults["moss_convrot_int8"] and defaults["moss_convrot_int8_te"] and defaults["moss_blocks_to_swap"] == 20
       and defaults["moss_dit_path"].endswith("moss_image_base_int8_convrot.safetensors") and defaults["moss_te_path"].endswith("qwen3.5_9b_int8_convrot.safetensors")
       and (defaults["moss_neg_prompt"], defaults["moss_sample_steps_gen"], defaults["moss_sample_cfg"]) == ("", 50, 3.0))
-old = {k: v for k, v in defaults.items() if k != "model_family" and not k.startswith("moss_")}
+old = {k: v for k, v in defaults.items() if k not in ("model_family", "tagger_model") and not k.startswith("moss_")}
 old["trigger_word"] = "from_1_13"
 g["SETTINGS_FILE"].write_text(json.dumps(old), encoding="utf-8")
 loaded = g["load_settings"]()
@@ -291,6 +294,53 @@ check("the model choice is saved with the other settings", json.loads(g["SETTING
 def shown(updates):
     return [u.get("visible") for u in updates]
 
+
+# --- Caption Source: any of the captioner's files, one or several ------------------------------------------------------------
+check("the Caption Source ticks: one per kind of caption file, ToriiGate's ticked by default",
+      g["MOSS_CAPTION_LABELS"] == ["ToriiGate (.toriigate.txt)", "JoyCaption (.joycaption.txt)", "Gemma 4 (.gemma4.txt)", "Tags (.txt)",
+                                   "WD tagger (.wd.txt)", "Kagami tagger (.kagami.txt)"]
+      and defaults["moss_caption_source"] == ["ToriiGate (.toriigate.txt)"], g["MOSS_CAPTION_LABELS"])
+for saved, want in ((NL, ["ToriiGate (.toriigate.txt)"]), (TAGS, ["Tags (.txt)"]), (BOTH, ["ToriiGate (.toriigate.txt)", "Tags (.txt)"]),
+                    (["Kagami tagger (.kagami.txt)", "JoyCaption (.joycaption.txt)"], ["JoyCaption (.joycaption.txt)", "Kagami tagger (.kagami.txt)"]),
+                    ("garbage", ["ToriiGate (.toriigate.txt)"]), ([], ["ToriiGate (.toriigate.txt)"])):
+    g["SETTINGS_FILE"].write_text(json.dumps(dict(old, moss_caption_source=saved)), encoding="utf-8")
+    got = g["load_settings"]()["moss_caption_source"]
+    check(f"a saved caption source of {saved!r} loads as the ticks {want}", got == want, got)
+ds2 = tmpdir("kinds")
+for n, files in (("a", {".joycaption.txt": "A photo of a cat.\nSecond line.", ".kagami.txt": "cat, no humans\nignored line", ".txt": "trig, cat"}),
+                 ("b", {".joycaption.txt": "Trig on a sofa.", ".wd.txt": "1girl, sofa"}),
+                 ("c", {".kagami.txt": "tree, outdoors"})):
+    Image.new("RGB", (640, 640), (9, 9, 9)).save(ds2 / f"{n}.png")
+    for sfx, text in files.items():
+        (ds2 / f"{n}{sfx}").write_text(text, encoding="utf-8")
+md, stats = g["build_moss_metadata"](str(ds2), "trig", ["Kagami tagger (.kagami.txt)", "JoyCaption (.joycaption.txt)"])
+cap = lambda n: md[(ds2 / f"{n}.png").resolve().as_posix()]["caption"]   # noqa: E731
+check("JoyCaption + Kagami: each image carries the captions it has, natural language first and whole, tags first line only",
+      cap("a") == ["trig, A photo of a cat.\nSecond line.", "trig, cat, no humans"] and cap("b") == "Trig on a sofa." and cap("c") == "trig, tree, outdoors", [cap(n) for n in "abc"])
+check("…the report: which kinds, how many images have all of them, and which train without one",
+      stats["kinds"] == ["joycaption", "kagami"] and stats["complete"] == 1 and stats["lacking"] == {"joycaption": ["c.png"], "kagami": ["b.png"]}
+      and stats["missing"] == [] and stats["candidates"] == 4, stats)
+md, stats = g["build_moss_metadata"](str(ds2), "", ["wd", "gemma4"])
+check("kinds no image has: every image without any is listed as missing", stats["missing"] == ["a.png", "c.png"] and len(md) == 1, stats)
+md3, stats3 = g["build_moss_metadata"](str(ds2), "", ["Tags (.txt)", "WD tagger (.wd.txt)", "Kagami tagger (.kagami.txt)"])
+check("three kinds at once", stats3["kinds"] == ["tags", "wd", "kagami"] and stats3["complete"] == 0 and stats3["candidates"] == 4
+      and md3[(ds2 / "a.png").resolve().as_posix()]["caption"] == ["trig, cat", "cat, no humans"], stats3)
+out = start("kinds", ds2, moss_caption_source=["JoyCaption (.joycaption.txt)", "Kagami tagger (.kagami.txt)"])
+check("a run on JoyCaption + Kagami captions starts, and the log says what each image trains on",
+      "📝 Captions: JoyCaption (.joycaption.txt) + Kagami tagger (.kagami.txt) — 3 images, 4 caption(s)" in out
+      and "1 image(s) have both captions and alternate" in out and "1 image(s) have no .joycaption.txt caption and train on what they have: c.png" in out
+      and "1 image(s) have no .kagami.txt caption and train on what they have: b.png" in out, [l for l in out.splitlines() if "caption" in l.lower()])
+info = json.loads((run_files("kinds")[0] / "run.json").read_text(encoding="utf-8"))
+check("run.json records the kinds", info["caption_source"] == ["joycaption", "kagami"], info["caption_source"])
+(ds2 / "c.kagami.txt").unlink()
+err = g["refresh_moss_metadata"](run_files("kinds")[0], next((run_files("kinds")[0] / "configs").glob("*_dataset.toml")))
+check("continuing that run rebuilds its captions from the same kinds, and names an image that has lost all of them",
+      err is not None and "JoyCaption (.joycaption.txt) + Kagami tagger (.kagami.txt)" in err and "c.png" in err, err)
+out = start("onekind", ds2, moss_caption_source=["Gemma 4 (.gemma4.txt)"])
+check("one kind that images lack: refused, saying which file and which captioner model writes it",
+      "Found 3 images without a .gemma4.txt caption — write them with start_captioner.bat (model: Gemma 4)" in out and not (OUT / "onekind").exists(), out.splitlines()[-1])
+out = start("nokind", ds2, moss_caption_source=[])
+check("no kind ticked: refused", "Caption Source: tick at least one kind of caption to train on." in out and not (OUT / "nokind").exists(), out.splitlines()[-1])
 
 H = "hidden"   # single controls stay in the page while hidden; the three groups are switched with True/False
 check("choosing MOSS-Image shows its paths, options and preview fields and hides Anima's; choosing Anima does the reverse",

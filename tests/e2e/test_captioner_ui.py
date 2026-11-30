@@ -101,7 +101,8 @@ try:
     check("captioner UI is up", ui_proc.poll() is None and "dependencies" in cfg)
     apis = {d.get("api_name") for d in cfg["dependencies"]}
     check("API: start, try_one, download, stop, unload, list_files, load_prompt, clear_prompt, poll",
-          {"start", "try_one", "check_hints", "download", "stop", "unload", "list_files", "load_prompt", "clear_prompt", "poll"} <= apis,
+          {"start", "try_one", "check_hints", "download", "stop", "unload", "list_files", "load_prompt", "clear_prompt", "poll",
+           "captioner_changed"} <= apis,
           sorted(a for a in apis if a))
 
     client.call("check_hints", values())
@@ -133,7 +134,7 @@ try:
         check("…with no name: the first image without a caption", "🔍 a03.jpg" in p["log"], p["log"][-200:])
         (DS / "a03.toriigate.txt").write_text(before, encoding="utf-8")
         tc = captioner_ui.tc
-        _, out = client.call("load_prompt", ["long"])
+        _, out = client.call("load_prompt", ["long", "toriigate", "any"])
         check("📋 Load: the model's prompt for the chosen format, and its system prompt",
               out[0] == tc.default_template("long") and out[1] == tc.tg.system_prompt, out)
         mine = out[0].replace("vivid", "vivid and calm") + "\nMention the lighting.\n"
@@ -156,7 +157,27 @@ try:
         check("…an image that isn't there is reported", "nope.png isn't an image in this folder" in poll(client)["log"])
         client.call("start", values(mode="external", url=url))
         p = wait_idle(client)
-        check("re-run with overwrite off skips everything", f"0 to caption, {N_IMAGES} already have .toriigate.txt" in p["log"], p["log"][-200:])
+        check("re-run with overwrite off skips everything", f"0 to caption with toriigate → <name>.toriigate.txt, {N_IMAGES} already have .toriigate.txt" in p["log"], p["log"][-200:])
+
+        # --- another model: its own formats, its own file
+        _, out = client.call("captioner_changed", ["joycaption"])
+        fmt_update = next(o for o in out if isinstance(o, dict) and o.get("value") == "straightforward")
+        check("choosing JoyCaption in the page: its formats, and the note says which file it writes",
+              [c[1] for c in fmt_update["choices"]][:2] == ["straightforward", "descriptive"] and ".joycaption.txt" in str(out[0]), out[0])
+        client.call("start", values(mode="external", url=url, captioner="joycaption", format="straightforward"))
+        p = wait_idle(client)
+        made = sorted(f.name for f in DS.glob("*.joycaption.txt"))
+        check("a JoyCaption run writes <name>.joycaption.txt for every image, next to the ToriiGate captions",
+              len(made) == N_IMAGES and len(list(DS.glob("*.toriigate.txt"))) == N_IMAGES
+              and f"{N_IMAGES} to caption with joycaption → <name>.joycaption.txt" in p["log"], (len(made), p["log"][-300:]))
+        check("…with JoyCaption's own prompt", "Write a straightforward caption for this image." in p["query"], p["query"][:120])
+        client.call("try_one", values(mode="external", url=url, captioner="gemma4", format="long_thoughts", try_image="a03.jpg"))
+        p = wait_idle(client)
+        check("🔍 Try one image with Gemma 4, the format box still on another model's format: Gemma's default prompt, nothing saved",
+              p["query"].startswith("Write a caption for this image in 2 to 4 sentences.") and "hatsune miku" in p["query"]
+              and not list(DS.glob("*.gemma4.txt")), p["query"][:160])
+        _, out = client.call("load_prompt", ["descriptive", "joycaption", "short"])
+        check("📋 Load for JoyCaption with a length", out[0] == "Write a short detailed description for this image.", out[0])
     finally:
         srv.kill()
 

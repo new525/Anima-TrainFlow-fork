@@ -63,7 +63,8 @@ class Handler(BaseHTTPRequestHandler):
         im = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
         info = {"system": system["content"][0]["text"], "query": part_txt["text"], "image_size": im.size,
                 "image_format": im.format, "image_mode": im.mode, "pixel00": im.convert("RGB").getpixel((0, 0)),
-                "temperature": req.get("temperature"), "max_tokens": req.get("max_tokens"), "seed": req.get("seed")}
+                "temperature": req.get("temperature"), "max_tokens": req.get("max_tokens"), "seed": req.get("seed"),
+                "top_p": req.get("top_p"), "top_k": req.get("top_k")}
         if RECORD:
             with open(RECORD, "a", encoding="utf-8") as f:
                 f.write(json.dumps(info) + "\n")

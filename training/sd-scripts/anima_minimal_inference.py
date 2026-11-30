@@ -1,3 +1,12 @@
+# [TrainFlow] The bundled python_embeded ignores PYTHONPATH and doesn't put a script's own folder on the module path
+# (python310._pth), so `library` and `networks` next to this file would not be found. The training scripts do the same.
+import sys as _sys
+from pathlib import Path as _Path
+
+_script_dir = str(_Path(__file__).resolve().parent)
+if _script_dir not in _sys.path:
+    _sys.path.insert(0, _script_dir)
+
 import argparse
 import datetime
 import gc

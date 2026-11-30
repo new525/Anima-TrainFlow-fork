@@ -28,7 +28,8 @@ tree, ds = work / "apptree", work / "ds"
 for d in (tree / "models", tree / "training" / "sd-scripts", ds):
     d.mkdir(parents=True)
 shutil.copy(APP, tree / "app.py")
-shutil.copy(APP.parent / "embedded_tags.py", tree / "embedded_tags.py")
+for module in ("embedded_tags.py", "caption_files.py", "taggers.py"):
+    shutil.copy(APP.parent / module, tree / module)
 for f in ("dit", "qwen", "vae"):
     (tree / "models" / f"{f}.safetensors").touch()
 for i in range(3):
@@ -50,7 +51,7 @@ try:
     client.call("start_training", ["kw", str(ds), str(m / "dit.safetensors"), str(m / "qwen.safetensors"), str(m / "vae.safetensors"),
                                    32, "1.0", "Prodigy", 2000, 100, 5, "a\nb", "neg", 1024, 1024, 30, 4.0, 42, 42, 1, 1, True, 0, 0,
                                    # model and the MOSS-Image inputs (unused by this Anima run), in UI order
-                                   "Anima", "", "", "", "", "Natural language (.toriigate.txt)", True, True, 20, True, 0, "", 50, 3.0])
+                                   "Anima", "", "", "", "", ["ToriiGate (.toriigate.txt)"], True, True, 20, True, 0, "", 50, 3.0])
     time.sleep(8)   # some steps, previews and loss points
     r = subprocess.run(["node", str(BROWSER / "ui_check.mjs"), f"http://127.0.0.1:{port}/", str(work / "ui.png")],
                        capture_output=True, text=True, timeout=300)

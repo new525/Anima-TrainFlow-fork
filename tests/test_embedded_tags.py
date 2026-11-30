@@ -11,6 +11,7 @@ wd_calls = []
 g["wd_tagger"].load_model = lambda: (wd_calls.append("load"), "FAKE-WD")[1]
 g["wd_tagger"].predict = lambda img, a, b: "wd, caption"
 g["wd_tagger"].unload_model = lambda: None
+g["wd_tagger"].ensure_files = lambda progress=None: []   # no model file here, and nothing is downloaded
 last = lambda gen: drain(g, gen)
 caption = lambda d, s: (d / f"{s}.txt").read_text(encoding="utf-8") if (d / f"{s}.txt").exists() else None
 _last_copy = None

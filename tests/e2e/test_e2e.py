@@ -1,6 +1,7 @@
 """End to end: the real app.py served by Gradio, driven through its API, with fake_trainer.py standing in for
 sd-scripts. Covers the trainer outliving the app (kill + restart + reattach), pause/halt/resume across restarts, block
-swap and multi-prompt previews in the config, checkpoint grid, loss history, Train More, a MOSS-Image run (its own
+swap and multi-prompt previews in the config, checkpoint grid, loss history, Train More, a new preview grid generated
+from the saved LoRAs (growing in the page, refusing training meanwhile, Stop), a MOSS-Image run (its own
 trainer, model files and caption sources, halt and resume), background tools, the inspector, the trigger prefix, and
 the training/tool interlock. The app tree lives in tests/e2e/_work (outside the
 server's working folder and the temp folder, so preview/grid serving depends on allowed_paths like a real install)."""
@@ -32,7 +33,8 @@ shutil.rmtree(WORK, ignore_errors=True)
 for d in (M, TREE / "training" / "sd-scripts", DS):
     d.mkdir(parents=True)
 shutil.copy(APP_SRC, TREE / "app.py")
-shutil.copy(APP_SRC.parent / "embedded_tags.py", TREE / "embedded_tags.py")
+for module in ("embedded_tags.py", "caption_files.py", "taggers.py"):
+    shutil.copy(APP_SRC.parent / module, TREE / module)
 for f in ("dit", "qwen", "vae"):
     (M / f"{f}.safetensors").touch()
 for i in range(3):
@@ -46,7 +48,7 @@ server = None
 
 def start_server():
     global server
-    env = dict(os.environ, FAKE_SIDE_LOG=str(WORK / "side.log"))
+    env = dict(os.environ, FAKE_SIDE_LOG=str(WORK / "side.log"), FAKE_INFER_LOG=str(WORK / "infer_args.jsonl"), FAKE_INFER_DELAY="0.1")
     server = subprocess.Popen([sys.executable, str(H / "run_app.py"), str(TREE / "app.py"), str(PORT)], cwd=SERVER_CWD, env=env,
                               stdout=open(WORK / "server.log", "a"), stderr=subprocess.STDOUT)
     for _ in range(120):
@@ -63,7 +65,7 @@ def kill_server():
     server.kill(); server.wait()   # like the console window being closed / the app crashing
 
 
-NL, TAGS, BOTH = "Natural language (.toriigate.txt)", "Tags (.txt)", "Both (one picked at random each step)"
+NL, TAGS, BOTH = ["ToriiGate (.toriigate.txt)"], ["Tags (.txt)"], ["ToriiGate (.toriigate.txt)", "Tags (.txt)"]   # Caption Source ticks
 MM = M / "moss_image"
 
 
@@ -171,6 +173,60 @@ try:
     check("old final LoRA kept", (run_dir / "kw-step00000600-final.safetensors").exists(), sorted(x.name for x in run_dir.glob("*.safetensors")))
     check("config backup kept", (run_dir / "configs" / "kw_training.before_extend_600.toml").exists())
 
+    # --- a new preview grid from the run's saved LoRAs and the prompts in the page
+    for script in ("anima_minimal_inference.py", "moss_image_minimal_inference.py"):
+        (TREE / "training" / "sd-scripts" / script).write_text("# stand-in: run_app.py launches fake_infer.py\n")
+    infer_log = WORK / "infer_args.jsonl"
+    grid_inputs = [KW, "kw, at the beach\nportrait, night", "neg", 1024, 1024, 30, 4.0, 42, "", 50, 3.0]
+    t0 = time.time(); _, out = call("start_preview_grid", grid_inputs); dt = time.time() - t0
+    check("Generate new grid returns at once and runs in the background", dt < 2.0 and "Generating a preview grid for kw/" in out[0]
+          and "LoRA(s) × 2 prompt(s)" in out[0], (f"{dt:.2f}s", out[0].splitlines()[-3:]))
+    _, out = call("start_training", args(steps=100, kw="kw4"))
+    check("training refused while a grid is being generated", "preview grid is being generated" in out[0].splitlines()[-1]
+          and not (OUT / "kw4").exists(), out[0].splitlines()[-1])
+    grid_dir, seen_growing, served = None, set(), None
+    for _ in range(240):
+        p = poll(call)
+        if isinstance(p[5], dict) and p[5].get("path"):
+            seen_growing.add(Path(p[5]["path"]).name)
+            served = p[5]
+        if "Preview grid running" not in p[2] and "🧮 Preview grid" in p[0]:
+            break
+        time.sleep(0.25)
+    grid_dir = sorted((run_dir / "preview_grids").iterdir())[-1]
+    lora_folders = sorted(d.name for d in grid_dir.iterdir() if d.is_dir())
+    steps_saved = sorted(int(f.name[len("kw-step"):len("kw-step") + 8]) for f in run_dir.glob("kw-step*.safetensors"))
+    check("a folder of images for every saved LoRA of the run, the final one included",
+          lora_folders == ["final"] + [f"step{s:08d}" for s in sorted(set(steps_saved) - {700})] and len(lora_folders) >= 7, lora_folders)
+    check("each has one image per prompt", all(len(list((grid_dir / d).glob("*.png"))) == 2 for d in lora_folders))
+    runs = [json.loads(l) for l in infer_log.read_text(encoding="utf-8").splitlines()] if infer_log.exists() else []
+    first = runs[0] if runs else []
+    check("each LoRA was one run of sd-scripts' Anima generation script, with the run's own model files",
+          len(runs) == len(lora_folders) and first[first.index("--real_script") + 1] == "anima_minimal_inference.py"
+          and first[first.index("--dit") + 1].endswith("models/dit.safetensors") and first[first.index("--text_encoder") + 1].endswith("models/qwen.safetensors"),
+          first[:12])
+    check("the page was given the grid while it grew, and the finished one at the end",
+          "grid.png" in seen_growing and any(n.startswith("grid_") for n in seen_growing), sorted(seen_growing))
+    check("the grid image is served to the browser", served is not None and "/gradio_api/file=" in (served.get("url") or "")
+          and httpx.get(served["url"] if served["url"].startswith("http") else f"http://127.0.0.1:{PORT}{served['url']}").status_code == 200, served)
+    with Image.open(grid_dir / "grid.png") as im:
+        check("the finished grid has a row per LoRA and a column per prompt",
+              im.size == (150 + 2 * 390 + 6, 32 + len(lora_folders) * 390 + 6 + 3 * 20 + 6), im.size)
+    _, out = call("start_preview_grid", [KW, "\n".join(f"prompt {i}" for i in range(40)), "neg", 1024, 1024, 30, 4.0, 42, "", 50, 3.0])
+    time.sleep(1.0)
+    _, out = call("stop_preview_grid", [])
+    check("Stop is acknowledged", "Stopping grid generation" in out[0], out[0].splitlines()[-1])
+    for _ in range(80):
+        p = poll(call)
+        if "Preview grid running" not in p[2]:
+            break
+        time.sleep(0.25)
+    left = [(pr.pid, pr.info["status"]) for pr in psutil.process_iter(["cmdline", "status"])
+            if any(Path(part).name == "fake_infer.py" for part in (pr.info["cmdline"] or [])[:3])]   # the script itself, as python's argument
+    check("…and ends the job, leaving no generation process behind", "Preview grid running" not in p[2] and not left, (p[2], left))
+    _, out = call("stop_preview_grid", [])
+    check("Stop with nothing running says so", "No preview grid is being generated" in out[0].splitlines()[-1], out[0].splitlines()[-1])
+
     # --- MOSS-Image: its own trainer script, model files and caption sources; halt, edit a caption, resume
     MM.mkdir()
     for f in ("dit", "te", "vae"):
@@ -206,7 +262,7 @@ try:
     check("MOSS: previews use MOSS-Image's own settings and no negative prompt when it's empty",
           prompt_lines == ["a portrait of mk --w 1024 --h 1024 --l 3.0 --s 50 --d 42", "mk, standing in the rain --w 1024 --h 1024 --l 3.0 --s 50 --d 42"], prompt_lines)
     info = json.loads((run_m / "run.json").read_text(encoding="utf-8"))
-    check("MOSS: run.json records the model and caption source", info.get("model_family") == "MOSS-Image" and info.get("caption_source") == BOTH, info)
+    check("MOSS: run.json records the model and caption source", info.get("model_family") == "MOSS-Image" and info.get("caption_source") == ["toriigate", "tags"], info)
     p = poll(call)
     check("MOSS: status follows the run", "Training" in p[2] and "mk/" in p[2], p[2])
     call("halt_training", [])
@@ -255,7 +311,7 @@ try:
     _, out = call("start_training", args(steps=100, kw="kw3"))
     check("training refused while bucketing works on its dataset", "still running on this dataset" in out[0].splitlines()[-1]
           and not (OUT / "kw3").exists(), out[0].splitlines()[-1])
-    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True])[1][0].splitlines()[-1]
+    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True, "wd"])[1][0].splitlines()[-1]
     check("second tool refused while one runs", "still running" in second, second)
     for _ in range(60):
         time.sleep(0.5); p = poll(call)
