@@ -176,6 +176,16 @@ try:
         check("🔍 Try one image with Gemma 4, the format box still on another model's format: Gemma's default prompt, nothing saved",
               p["query"].startswith("Write a caption for this image in 2 to 4 sentences.") and "hatsune miku" in p["query"]
               and not list(DS.glob("*.gemma4.txt")), p["query"][:160])
+        _, out = client.call("captioner_changed", ["gemma4opus"])
+        check("choosing the 31B Opus distill in the page: its file, its size in the note, and the GPU layers box set to auto",
+              ".gemma4opus.txt" in str(out[0]) and "18.7 GB" in str(out[0])
+              and any(isinstance(o, dict) and o.get("value") == "auto" for o in out)
+              and any(isinstance(o, dict) and o.get("value") == "gemma-4-31B-it-Claude-Opus-Distill.q4_k_m.gguf" for o in out), out[0])
+        client.call("try_one", values(mode="external", url=url, captioner="gemma4opus", gpu_layers="auto", try_image="a03.jpg"))
+        p = wait_idle(client)
+        check("🔍 Try one image with it: Gemma's prompt with the image's tags, a caption shown, nothing saved",
+              p["query"].startswith("Write a caption for this image in 2 to 4 sentences.") and "hatsune miku" in p["query"]
+              and p["caption"].startswith("A caption for a") and not list(DS.glob("*.gemma4opus.txt")), (p["query"][:120], p["caption"]))
         _, out = client.call("load_prompt", ["descriptive", "joycaption", "short"])
         check("📋 Load for JoyCaption with a length", out[0] == "Write a short detailed description for this image.", out[0])
     finally:

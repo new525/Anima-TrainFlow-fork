@@ -7,11 +7,12 @@ Writes a caption for every image in a folder, with the model you choose. Each mo
 | **ToriiGate 0.5** (default) | `<name>.toriigate.txt` | A 4B vision model for anime art ([Minthy/ToriiGate-0.5](https://huggingface.co/Minthy/ToriiGate-0.5)). Uses your tags and character names as hints. | 5.2 GB + 0.7 GB |
 | **JoyCaption Beta One** | `<name>.joycaption.txt` | An 8B captioner for photos and art alike ([fancyfeast](https://huggingface.co/fancyfeast/llama-joycaption-beta-one-hf-llava)). Only follows its own fixed prompts; tags aren't sent to it. | 4.9 GB + 0.9 GB |
 | **Gemma 4 E4B** | `<name>.gemma4.txt` | Google's general vision model. It has no captioning prompt of its own: the prompts are TrainFlow's, and it follows whatever you write. | 4.6 GB + 1.0 GB |
+| **Gemma 4 31B Opus distill** | `<name>.gemma4opus.txt` | The large Gemma 4, fine-tuned by TeichAI on Claude Opus reasoning traces ([TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF](https://huggingface.co/TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF), Q4_K_M). Same prompts as Gemma 4. Larger than most cards hold: part of it runs on the CPU. | **18.7 GB** + 1.2 GB |
 | **WD EVA02-Large tagger v3** | `<name>.wd.txt` | Danbooru tags, general and character. The trainer's tagger. | 1.26 GB |
 | **Kagami-24k tagger** | `<name>.kagami.txt` | Danbooru tags from a 24,000-tag vocabulary, general tags only: no character names. | 0.66 GB |
 
 - Your tag captions (`<name>.txt`) are never touched, by any model.
-- The first three run in [llama.cpp](https://github.com/ggml-org/llama.cpp); the two taggers run in onnxruntime, from the same files the trainer's Auto-Caption uses (`models\` in the TrainFlow folder).
+- The first four run in [llama.cpp](https://github.com/ggml-org/llama.cpp); the two taggers run in onnxruntime, from the same files the trainer's Auto-Caption uses (`models\` in the TrainFlow folder).
 - The tool runs on its own; TrainFlow doesn't need to be open.
 
 It comes with a web UI and a command line. Both use the same code.
@@ -21,7 +22,7 @@ It comes with a web UI and a command line. Both use the same code.
 > - The duplicate check sets them aside with their image, and copies each to the copy that's kept.
 > - 🔎 Inspect Dataset counts them per model and leaves them out of the tag checks.
 
-**Which one?** There is no independent comparison of these models on anime art. ToriiGate is built for it and is the only one that takes your tags and character names the way it was trained to. JoyCaption is the one to try for photos and mixed styles. Gemma 4 is for when you want to write the instructions yourself. Try two on a few images with 🔍 Try one image before a whole folder.
+**Which one?** There is no independent comparison of these models on anime art. ToriiGate is built for it and is the only one that takes your tags and character names the way it was trained to. JoyCaption is the one to try for photos and mixed styles. Gemma 4 is for when you want to write the instructions yourself; its 31B Opus distill is the same idea at four times the size, for those with the memory and the patience. Try two on a few images with 🔍 Try one image before a whole folder.
 
 ## Start
 
@@ -47,7 +48,7 @@ toriigate_cli.bat --help
 
 ### What the first run downloads
 
-- **`runtime\llama.cpp\`** (in this folder), for ToriiGate, JoyCaption and Gemma 4: llama.cpp release `b12211`, the Windows CUDA 12.4 build, together with its CUDA runtime. That build runs on RTX 20-series cards and newer.
+- **`runtime\llama.cpp\`** (in this folder), for ToriiGate, JoyCaption and both Gemma 4 models: llama.cpp release `b12211`, the Windows CUDA 12.4 build, together with its CUDA runtime. That build runs on RTX 20-series cards and newer.
 - **The model you chose**, when it is first used. The others aren't downloaded until you choose them.
 
 | Model | Files | From | Stored in |
@@ -55,6 +56,7 @@ toriigate_cli.bat --help
 | ToriiGate 0.5 | `ToriiGate-0.5_Q8_0.gguf` (5.16 GB), `mmproj_BF16.gguf` | [SleepVeryHard/ToriiGate-0.5_GGUF](https://huggingface.co/SleepVeryHard/ToriiGate-0.5_GGUF) | `models\` in this folder |
 | JoyCaption Beta One | `Llama-Joycaption-Beta-One-Hf-Llava-Q4_K.gguf` (4.92 GB), `llama-joycaption-beta-one-llava-mmproj-model-f16.gguf` (0.88 GB) | [concedo/llama-joycaption-beta-one-hf-llava-mmproj-gguf](https://huggingface.co/concedo/llama-joycaption-beta-one-hf-llava-mmproj-gguf) | `models\` in this folder |
 | Gemma 4 E4B | `gemma-4-E4B-it-Q4_0.gguf` (4.59 GB), `mmproj-gemma-4-E4B-it-BF16.gguf` (0.99 GB) | [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) | `models\` in this folder |
+| Gemma 4 31B Opus distill | `gemma-4-31B-it-Claude-Opus-Distill.q4_k_m.gguf` (18.69 GB), `mmproj-F16.gguf` (1.20 GB) | [TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF](https://huggingface.co/TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF) | `models\` in this folder |
 | WD tagger | `model.onnx` (1.26 GB), `selected_tags.csv` | [SmilingWolf/wd-eva02-large-tagger-v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3) | `models\wd-eva02-large-tagger-v3\` in the TrainFlow folder, shared with the trainer |
 | Kagami tagger | `model_prob.onnx` (0.66 GB), `selected_tags.csv` | [Redstonexs/kagami-24k](https://huggingface.co/Redstonexs/kagami-24k) | `models\kagami-24k\` in the TrainFlow folder, shared with the trainer |
 
@@ -66,7 +68,7 @@ Downloads resume if they're interrupted. ⬇ Download now fetches what the chose
 
 ### Model
 
-The **Model** box chooses which of the five captions to write. Changing it changes the caption formats on offer, the files that get loaded, and the file that is written. Only one model is loaded at a time: starting another unloads the one before.
+The **Model** box chooses which of the six captions to write. Changing it changes the caption formats on offer, the files that get loaded, and the file that is written. Only one model is loaded at a time: starting another unloads the one before.
 
 A caption format, a temperature or a model file belongs to the model it was chosen for. Switching models puts each of those back to the new model's own.
 
@@ -123,6 +125,22 @@ Gemma 4 is a general model with no captioning prompt of its own. The two prompts
 - It runs with Google's recommended sampling: temperature 1.0, top-p 0.95, top-k 64, and up to 512 new tokens.
 - It follows instructions, so *Your own prompt* is where this model earns its place. It was not trained on anime art in particular, and it may soften or refuse explicit images.
 
+### Gemma 4 31B Opus distill
+
+[TeichAI's fine-tune](https://huggingface.co/TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF) of Gemma 4 31B on reasoning traces from Claude Opus, in its `Q4_K_M` build. It is asked exactly as Gemma 4 E4B is: the same two formats, the same TrainFlow prompts and hints, the same sampling (its card gives the same values), up to 512 new tokens. It writes `<name>.gemma4opus.txt`, so its captions sit next to the E4B's.
+
+**It is big.** The model file is 18.7 GB and its vision file 1.2 GB.
+- *GPU layers* is set to **auto** when you choose it: llama.cpp puts as many layers on the GPU as fit in its free memory and runs the rest on the CPU, from system RAM. An 11 GB card has room for less than half of it.
+- What doesn't fit on the card has to fit in system RAM, and the download needs 20 GB of disk.
+- How it was split is in `runtime\llama-server.log`.
+- A caption is given 30 minutes before it counts as failed, where the other models get 10. How long one really takes on your PC is something only 🔍 Try one image can tell you: it hasn't been measured.
+
+**It was trained to reason, and that is switched off here.** Its chat template turns thinking on unless told otherwise. llama-server is started with `--reasoning off` (for every model), and each request to this model says so again, so a server of your own is covered too. If an answer still comes back as thinking and nothing else, the image is counted as failed and nothing is written: reasoning is not a caption to train on.
+
+**What its training was for:** its card lists coding, science, research and general instruction-following. It says nothing about images or captions, and the four datasets it names are reasoning traces. Whether it captions better than Google's own 31B, or than the E4B, is not something its card claims or this fork has tested.
+
+**There is a v2.** The model's card recommends its successor, [gemma-4-31B-it-Claude-Opus-Distill-v2-GGUF](https://huggingface.co/TeichAI/gemma-4-31B-it-Claude-Opus-Distill-v2-GGUF), naming better data and chat template fixes. This tool loads the first version, the one asked for. To try another build, change the repo and files under *Model and server*.
+
 ### WD and Kagami taggers
 
 These write comma-separated tags in the trainer's caption format (spaces instead of underscores, the most confident tag first).
@@ -138,7 +156,7 @@ These write comma-separated tags in the trainer's caption format (spaces instead
 
 ### Hints: tags and names
 
-This section applies to ToriiGate and Gemma 4, and to the one name JoyCaption can take. The taggers use no hints.
+This section applies to ToriiGate and both Gemma 4 models, and to the one name JoyCaption can take. The taggers use no hints.
 
 ToriiGate's model card says captions get names right when the model is given the image's tags and characters. For each image the tool looks, in this order, at:
 
@@ -215,8 +233,9 @@ Empty boxes use what each model's makers use:
 | ToriiGate | 0.5 | 2048 | |
 | JoyCaption | 0.6 | 512 | top-p 0.9 |
 | Gemma 4 | 1.0 | 512 | top-p 0.95, top-k 64 |
+| Gemma 4 31B Opus distill | 1.0 | 512 | top-p 0.95, top-k 64, thinking off |
 
-Each image is scaled to at most 1 megapixel and sent as a JPEG at quality 95, as ToriiGate's reference script does; the same is done for the other two.
+Each image is scaled to at most 1 megapixel and sent as a JPEG at quality 95, as ToriiGate's reference script does; the same is done for the others.
 
 Seed `-1` picks a random one each time.
 
@@ -229,7 +248,8 @@ Seed `-1` picks a random one each time.
 **Picking another model file:** 🔄 List files shows every `.gguf` in the chosen model's repo with its size. Pick a smaller quant if the model doesn't fit next to other things on the GPU, or a bigger one if you have the room. A local `.gguf` path also works. Empty boxes mean the model's own files.
 
 **GPU layers:**
-- **all** (default): the whole model runs on the GPU.
+- **all** (default, except for the 31B model): the whole model runs on the GPU.
+- **auto** (default for the 31B model): llama.cpp puts as many layers on the GPU as fit in its free memory, vision file included, and runs the rest on the CPU. Use it for any model larger than your card.
 - A number puts only that many layers there.
 - **0** runs on the CPU, which is much slower.
 
@@ -243,9 +263,9 @@ Seed `-1` picks a random one each time.
 
 | Where | What |
 |---|---|
-| next to each image | the caption, in the chosen model's file: `<name>.toriigate.txt`, `<name>.joycaption.txt`, `<name>.gemma4.txt`, `<name>.wd.txt` or `<name>.kagami.txt` |
+| next to each image | the caption, in the chosen model's file: `<name>.toriigate.txt`, `<name>.joycaption.txt`, `<name>.gemma4.txt`, `<name>.gemma4opus.txt`, `<name>.wd.txt` or `<name>.kagami.txt` |
 | the image folder | `toriigate_captions.log`: one line per image with the model (for all but ToriiGate), the format, time, tokens and where the hints came from. Failures are logged too. |
-| this folder | `settings.json` (UI settings), `runtime\` (llama.cpp and its log), `models\` (the three llama.cpp models) |
+| this folder | `settings.json` (UI settings), `runtime\` (llama.cpp and its log), `models\` (the llama.cpp models) |
 | the TrainFlow folder | `models\wd-eva02-large-tagger-v3\`, `models\kagami-24k\` (the taggers, shared with the trainer) |
 
 Images that already have the chosen model's file are skipped unless *Overwrite* is on, so an interrupted run picks up where it stopped. Another model's file is no reason to skip.
@@ -273,7 +293,14 @@ Images that already have the chosen model's file are skipped unless *Overwrite* 
 - Gemma 4 is in the supported-model list of llama.cpp `b12211`, the release this tool downloads.
 - What is sent for each model (system prompt, prompt, sampling settings) and which file is written, against the stand-in server: `tests/test_captioner_models.py`.
 
+**Checked, Gemma 4 31B Opus distill:**
+- The two files exist under those names and sizes. The model file's header says `gemma4`, 60 blocks, quantization Q4_K_M, and its architecture values are the same as those of Google's 31B build from ggml-org; so are the vision file's.
+- Its chat template differs from Google's. Rendered for this tool's kind of request with thinking off, the two give the same prompt, character for character. With nothing said about thinking, Google's leaves it off and this one turns it on. (Rendered with Python's Jinja2, not with llama.cpp's own template engine.)
+- In the source of llama.cpp `b12211`: `-ngl auto` exists and its memory fitting counts the vision file; `--reasoning off` and a request's `chat_template_kwargs` both set the template's thinking switch; an image reaches the template as text, so the template's own image handling isn't used.
+- What is sent to it, the file it writes, the thinking block taken out of an answer and a thinking-only answer refused: `tests/test_captioner_models.py`.
+
 **Not checked yet:**
+- **The 31B Opus distill has not been run at all.** Not checked: that it loads, how llama.cpp splits it on an 11 GB card, how long a caption takes, whether it stays out of thinking, and what it writes.
 - **JoyCaption and Gemma 4 have not been run at all**, on a GPU or otherwise. Everything up to the request is tested; that llama.cpp `b12211` loads these two files and what the captions look like is not. Use 🔍 Try one image first.
 - **Gemma 4's prompts** are TrainFlow's own and untried on the real model.
 - **Caption quality:** the real model hasn't been run on a GPU.

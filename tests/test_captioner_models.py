@@ -1,4 +1,5 @@
-"""The captioner's choice of model: ToriiGate, JoyCaption Beta One, Gemma 4, and the WD and Kagami taggers.
+"""The captioner's choice of model: ToriiGate, JoyCaption Beta One, Gemma 4 (E4B and the 31B Opus distill), and the WD
+and Kagami taggers.
 
 Each model: its own caption file, its own prompts and request settings (JoyCaption's and Gemma 4's are checked against
 what their makers publish), and what is sent to llama-server, against the stand-in server e2e/fake_llama_server.py.
@@ -38,17 +39,18 @@ def grabber():
 
 # --- the models and their files ----------------------------------------------------------------------------------------
 C = tc.CAPTIONERS
-check("five models: ToriiGate first and the default", list(C) == ["toriigate", "joycaption", "gemma4", "wd", "kagami"]
+check("six models: ToriiGate first and the default", list(C) == ["toriigate", "joycaption", "gemma4", "gemma4opus", "wd", "kagami"]
       and tc.DEFAULT_CAPTIONER == "toriigate" and tc.Options().captioner == "toriigate")
 check("every model writes its own file", {k: c.suffix for k, c in C.items()} ==
-      {"toriigate": ".toriigate.txt", "joycaption": ".joycaption.txt", "gemma4": ".gemma4.txt", "wd": ".wd.txt", "kagami": ".kagami.txt"})
+      {"toriigate": ".toriigate.txt", "joycaption": ".joycaption.txt", "gemma4": ".gemma4.txt", "gemma4opus": ".gemma4opus.txt",
+       "wd": ".wd.txt", "kagami": ".kagami.txt"})
 check("…the same file names the trainer goes by (caption_files.py)",
-      all(caption_files.KIND[k].suffix == c.suffix for k, c in C.items()) and len(set(c.suffix for c in C.values())) == 5)
+      all(caption_files.KIND[k].suffix == c.suffix for k, c in C.items()) and len(set(c.suffix for c in C.values())) == 6)
 img = Path("ds") / "pic.one.png"
 check("caption_path: <name without extension><the model's suffix>",
       [tc.caption_path(img, k).name for k in C] == ["pic.one.toriigate.txt", "pic.one.joycaption.txt", "pic.one.gemma4.txt",
-                                                    "pic.one.wd.txt", "pic.one.kagami.txt"] and tc.caption_path(img).name == "pic.one.toriigate.txt")
-check("three run in llama-server, two are taggers", [c.kind for c in C.values()] == ["vlm", "vlm", "vlm", "tagger", "tagger"])
+                                                    "pic.one.gemma4opus.txt", "pic.one.wd.txt", "pic.one.kagami.txt"] and tc.caption_path(img).name == "pic.one.toriigate.txt")
+check("four run in llama-server, two are taggers", [c.kind for c in C.values()] == ["vlm", "vlm", "vlm", "vlm", "tagger", "tagger"])
 check("ToriiGate is as before: its GGUF build, its prompts' formats, temperature 0.5, 2048 tokens, tags in its prompt",
       (C["toriigate"].repo, C["toriigate"].model, C["toriigate"].mmproj) == ("SleepVeryHard/ToriiGate-0.5_GGUF", "ToriiGate-0.5_Q8_0.gguf", "mmproj_BF16.gguf")
       and list(C["toriigate"].formats) == tc.FORMATS and C["toriigate"].default_format == "short"
@@ -63,6 +65,25 @@ check("Gemma 4: ggml-org's E4B build, Google's sampling settings (temperature 1.
       (C["gemma4"].repo, C["gemma4"].model, C["gemma4"].mmproj) ==
       ("ggml-org/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_0.gguf", "mmproj-gemma-4-E4B-it-BF16.gguf")
       and tc.request_settings(tc.Options(captioner="gemma4")) == {"max_tokens": 512, "temperature": 1.0, "top_p": 0.95, "top_k": 64})
+OPUS = C["gemma4opus"]
+check("Gemma 4 31B Opus distill: TeichAI's Q4_K_M file with the F16 projector from the same repo",
+      (OPUS.repo, OPUS.model, OPUS.mmproj) == ("TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF",
+                                              "gemma-4-31B-it-Claude-Opus-Distill.q4_k_m.gguf", "mmproj-F16.gguf"))
+check("…Gemma 4's prompts, system prompt, formats and sampling (its card gives the same: 1.0 / 0.95 / 64)",
+      tc.request_settings(tc.Options(captioner="gemma4opus")) == tc.request_settings(tc.Options(captioner="gemma4"))
+      and OPUS.system_prompt == tc.GEMMA_SYSTEM_PROMPT and OPUS.formats == C["gemma4"].formats and OPUS.tag_hints
+      and all(tc.default_template(f, "gemma4opus") == tc.GEMMA_PROMPTS[f] for f in ("short", "long")))
+check("…loaded with GPU layers 'auto' (18.7 GB is more than most cards hold); the others keep 'all'",
+      {k: c.gpu_layers for k, c in C.items() if c.kind == "vlm"} == {"toriigate": "all", "joycaption": "all", "gemma4": "all", "gemma4opus": "auto"}
+      and tc.server_gpu_layers(tc.ServerConfig(), OPUS) == "auto" and tc.server_gpu_layers(tc.ServerConfig(), C["gemma4"]) == "all")
+check("…unless you fill GPU layers in yourself", tc.server_gpu_layers(tc.ServerConfig(gpu_layers=" 30 "), OPUS) == "30"
+      and tc.server_gpu_layers(tc.ServerConfig(gpu_layers="all"), OPUS) == "all" and tc.ServerConfig().gpu_layers == "")
+check("…and given three times as long for a caption; your own time limit replaces any model's",
+      (tc.request_timeout(tc.Options(captioner="gemma4opus")), tc.request_timeout(tc.Options(captioner="gemma4")), tc.request_timeout(tc.Options()))
+      == (1800.0, 600.0, 600.0) and tc.request_timeout(tc.Options(captioner="gemma4opus", timeout=90)) == 90.0)
+cmd = tc.LlamaServer("llama-server", Path("m.gguf"), Path("mm.gguf"), tc.server_gpu_layers(tc.ServerConfig(), OPUS)).command()
+check("llama-server's command for it: -ngl auto, and thinking switched off as for every model",
+      cmd[cmd.index("-ngl") + 1] == "auto" and cmd[cmd.index("--reasoning") + 1] == "off", cmd)
 check("your own temperature and token limit replace the model's; its other sampling settings stay",
       tc.request_settings(tc.Options(captioner="gemma4", temperature=0.2, max_tokens=900)) ==
       {"max_tokens": 900, "temperature": 0.2, "top_p": 0.95, "top_k": 64}
@@ -208,17 +229,74 @@ try:
     events.clear()
     session.caption_folder(d, tc.Options(captioner="joycaption", format="long_thoughts", overwrite=True), limit=1)
     check("a format this model doesn't have: said, and its default used", "'long_thoughts' isn't one of joycaption's formats: using 'straightforward'" in said())
+    events.clear()
+    n_before = len(records())
+    s5 = session.caption_folder(d, tc.Options(captioner="gemma4opus"))
+    r = records()[n_before:]
+    check("the 31B distill on the same folder: a .gemma4opus.txt per image, next to the E4B's .gemma4.txt",
+          s5["captioned"] == n_images and s5["skipped"] == 0 and len(list(d.glob("*.gemma4opus.txt"))) == n_images
+          and len(list(d.glob("*.gemma4.txt"))) == n_images and "to caption with gemma4opus → <name>.gemma4opus.txt" in said(), (s5, said()[:300]))
+    check("…asked as Gemma 4 is: the same system prompt, prompt and sampling, tags as hints",
+          all(x["system"] == tc.GEMMA_SYSTEM_PROMPT and x["temperature"] == 1.0 and x["top_p"] == 0.95 and x["top_k"] == 64
+              and x["max_tokens"] == 512 and x["query"].startswith("Write a caption for this image") for x in r)
+          and any("Booru tags for this image, as hints" in x["query"] for x in r), r[0])
+    check("…and every request to it switches thinking off (its chat template thinks by default); no other model's does",
+          all(x["chat_template_kwargs"] == {"enable_thinking": False} for x in r)
+          and all(x["chat_template_kwargs"] is None for x in records()[:n_before]), r[0])
     check("the tag captions were never touched", not list(d.glob("a0[1-9].txt")))
 finally:
     proc.kill()
+
+
+# --- a model that reasons: its thinking is never written as a caption -------------------------------------------------------
+def one_run(mode, captioner):
+    """Caption the Grabber folder with a server in this mode: (stats, folder, what was logged)."""
+    port = tc.free_port()
+    proc = subprocess.Popen([sys.executable, str(FAKE), "--port", str(port)], stdout=subprocess.DEVNULL,
+                            env=dict(os.environ, FAKE_LLAMA_MODE=mode, FAKE_LLAMA_LOAD="0"))
+    url = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                if httpx.get(f"{url}/health", timeout=1).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        d, events = grabber(), []
+        stats = tc.Session(tc.ServerConfig(mode="external", url=url), events.append).caption_folder(d, tc.Options(captioner=captioner), limit=2)
+        return stats, d, "\n".join(e.message for e in events)
+    finally:
+        proc.kill()
+
+
+stats, d, said_all = one_run("channel", "gemma4opus")
+texts = [f.read_text(encoding="utf-8") for f in d.glob("*.gemma4opus.txt")]
+check("Gemma 4's empty thinking block in front of the answer (its larger models write one with thinking off): taken out",
+      stats["captioned"] == 2 and len(texts) == 2 and all(t.startswith("A caption for a") and "channel" not in t for t in texts), texts)
+stats, d, said_all = one_run("reasoning", "gemma4opus")
+check("an answer that is only thinking: the image fails, nothing is written, and the message says why",
+      stats["captioned"] == 0 and stats["failed"] == 2 and not list(d.glob("*.gemma4opus.txt"))
+      and "answered with thinking only" in said_all and "--reasoning off" in said_all, said_all[-400:])
+stats, d, said_all = one_run("reasoning_length", "gemma4opus")
+check("…cut off while thinking: the message says to raise Max new tokens",
+      stats["failed"] == 2 and "ran out of tokens while thinking — raise Max new tokens" in said_all, said_all[-400:])
+stats, d, said_all = one_run("reasoning", "gemma4")
+check("…the same for Gemma 4 E4B and JoyCaption: thoughts are not a caption",
+      stats["failed"] == 2 and not list(d.glob("*.gemma4.txt")) and one_run("reasoning", "joycaption")[0]["failed"] == 2)
+stats, d, said_all = one_run("reasoning", "toriigate")
+check("…ToriiGate keeps its exception: its chat template can put the whole answer there",
+      stats["captioned"] == 2 and all(f.read_text(encoding="utf-8").startswith("A caption") for f in d.glob("*.toriigate.txt")), stats)
 
 
 # --- one model in llama-server at a time -----------------------------------------------------------------------------------
 class FakeServer:
     started = []
 
+    layers = []
+
     def __init__(self, exe, model, mmproj, gpu_layers="all", ctx=8192):
         self.model, self.mmproj, self.port, self.stopped = Path(model), Path(mmproj), 1234, False
+        FakeServer.layers.append(gpu_layers)
 
     def start(self, stop_event=None):
         FakeServer.started.append((self.model.name, self.mmproj.name))
@@ -245,8 +323,21 @@ try:
     check("another model: the first is stopped and the new one's files are loaded",
           first.stopped and FakeServer.started[-1] == ("gemma-4-E4B-it-Q4_0.gguf", "mmproj-gemma-4-E4B-it-BF16.gguf") and len(FakeServer.started) == 2,
           FakeServer.started)
+    events.clear()
+    session.prepare(None, "gemma4opus")
+    said_now = "\n".join(e.message for e in events)
+    check("the 31B distill: its two files, loaded with GPU layers 'auto' where the E4B got 'all', and the log says what that means",
+          FakeServer.started[-1] == ("gemma-4-31B-it-Claude-Opus-Distill.q4_k_m.gguf", "mmproj-F16.gguf")
+          and FakeServer.layers[-2:] == ["all", "auto"] and "GPU layers: auto" in said_now and "the rest on the CPU" in said_now, said_now)
+    n = len(FakeServer.started)
+    session.prepare(None, "gemma4opus")
+    check("…asked for again: not loaded twice", len(FakeServer.started) == n)
+    session.cfg.gpu_layers = "24"
+    session.prepare(None, "gemma4opus")
+    check("…another GPU layers setting: loaded again with it", len(FakeServer.started) == n + 1 and FakeServer.layers[-1] == "24")
+    session.cfg.gpu_layers = ""
     session.prepare(None, "toriigate")
-    check("…and back to ToriiGate's", FakeServer.started[-1] == ("ToriiGate-0.5_Q8_0.gguf", "mmproj_BF16.gguf"))
+    check("…and back to ToriiGate's", FakeServer.started[-1] == ("ToriiGate-0.5_Q8_0.gguf", "mmproj_BF16.gguf") and FakeServer.layers[-1] == "all")
     try:
         session.prepare(None, "wd")
         refused = ""
@@ -393,7 +484,7 @@ def cli(*args):
 
 d = grabber()
 r = cli("--help")
-check("--help lists the five models with their files and formats", all(f"{k}  →  <name>{c.suffix}" in r.stdout for k, c in C.items())
+check("--help lists the six models with their files and formats", all(f"{k}  →  <name>{c.suffix}" in r.stdout for k, c in C.items())
       and "straightforward" in r.stdout and "[default]" in r.stdout and "--captioner" in r.stdout, r.stdout[-600:])
 r = cli(str(d), "--captioner", "joycaption", "--dry-run", "--limit", "2")
 check("--captioner joycaption --dry-run: JoyCaption's prompt per image, tags marked as not sent",
@@ -423,16 +514,26 @@ check("UI, choosing JoyCaption: its formats (default first chosen), the length b
       "`<name>.joycaption.txt`" in out[0] and out[1]["value"] == "straightforward" and [k for _, k in out[1]["choices"]] == list(joy.PROMPTS)
       and out[2]["visible"] is True and out[3]["visible"] is True and out[4]["visible"] is False
       and out[5]["value"] == C["joycaption"].repo and out[6]["value"] == C["joycaption"].model and out[7]["value"] == C["joycaption"].mmproj
-      and out[8]["label"] == "Overwrite existing .joycaption.txt" and "0.6" in out[11]["label"] and "512" in out[12]["label"], out[:3])
+      and out[9]["label"] == "Overwrite existing .joycaption.txt" and "0.6" in out[12]["label"] and "512" in out[13]["label"], out[:3])
 out = cui.captioner_changed("kagami")
 check("UI, choosing Kagami: the threshold boxes instead of the prompt and server boxes; no character threshold to set",
       out[2]["visible"] is False and out[3]["visible"] is False and out[4]["visible"] is True and out[1]["value"] == "tags"
-      and "0.37" in out[9]["label"] and out[10]["interactive"] is False and out[5]["value"] == "" and out[8]["label"] == "Overwrite existing .kagami.txt", out[9])
+      and "0.37" in out[10]["label"] and out[11]["interactive"] is False and out[5]["value"] == "" and out[9]["label"] == "Overwrite existing .kagami.txt", out[10])
 out = cui.captioner_changed("wd")
-check("UI, choosing WD: both thresholds", "0.35" in out[9]["label"] and out[10]["interactive"] is True)
+check("UI, choosing WD: both thresholds", "0.35" in out[10]["label"] and out[11]["interactive"] is True)
 out = cui.captioner_changed("toriigate")
 check("UI, back to ToriiGate: its formats and files, no length box", out[1]["value"] == "short" and out[2]["visible"] is False
-      and out[3]["visible"] is True and out[6]["value"] == "ToriiGate-0.5_Q8_0.gguf" and "0.5" in out[11]["label"] and "2048" in out[12]["label"])
+      and out[3]["visible"] is True and out[6]["value"] == "ToriiGate-0.5_Q8_0.gguf" and "0.5" in out[12]["label"] and "2048" in out[13]["label"])
+out = cui.captioner_changed("gemma4opus")
+check("UI, choosing the 31B distill: its file name, its files, Gemma's formats, and GPU layers set to auto",
+      "`<name>.gemma4opus.txt`" in out[0] and "18.7 GB" in out[0] and out[1]["value"] == "short" and [k for _, k in out[1]["choices"]] == ["short", "long"]
+      and (out[5]["value"], out[6]["value"], out[7]["value"]) == (OPUS.repo, OPUS.model, OPUS.mmproj) and out[8]["value"] == "auto"
+      and out[9]["label"] == "Overwrite existing .gemma4opus.txt" and out[3]["visible"] is True, out[:2])
+check("UI, choosing any other model: GPU layers back to all", all(cui.captioner_changed(k)[8]["value"] == "all" for k in ("toriigate", "joycaption", "gemma4")))
+v = dict(cui.DEFAULTS, folder="x", captioner="gemma4opus", gpu_layers=None)
+_, opts, cfg = cui.split_values([v[k] for k in cui.UI_KEYS])
+check("UI: an emptied GPU layers box means the model's own", cfg.gpu_layers == "" and tc.server_gpu_layers(cfg, tc.captioner_of(opts)) == "auto"
+      and cui.DEFAULTS["gpu_layers"] == "")
 check("UI: 📋 Load gives the chosen model's prompt and system prompt",
       cui.load_prompt("long", "gemma4") == (tc.GEMMA_PROMPTS["long"], tc.GEMMA_SYSTEM_PROMPT)
       and cui.load_prompt("descriptive", "joycaption", "short") == ("Write a short detailed description for this image.", "You are a helpful image captioner.")

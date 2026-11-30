@@ -297,8 +297,9 @@ def shown(updates):
 
 # --- Caption Source: any of the captioner's files, one or several ------------------------------------------------------------
 check("the Caption Source ticks: one per kind of caption file, ToriiGate's ticked by default",
-      g["MOSS_CAPTION_LABELS"] == ["ToriiGate (.toriigate.txt)", "JoyCaption (.joycaption.txt)", "Gemma 4 (.gemma4.txt)", "Tags (.txt)",
-                                   "WD tagger (.wd.txt)", "Kagami tagger (.kagami.txt)"]
+      g["MOSS_CAPTION_LABELS"] == ["ToriiGate (.toriigate.txt)", "JoyCaption (.joycaption.txt)", "Gemma 4 (.gemma4.txt)",
+                                   "Gemma 4 31B Opus distill (.gemma4opus.txt)", "Tags (.txt)", "WD tagger (.wd.txt)",
+                                   "Kagami tagger (.kagami.txt)"]
       and defaults["moss_caption_source"] == ["ToriiGate (.toriigate.txt)"], g["MOSS_CAPTION_LABELS"])
 for saved, want in ((NL, ["ToriiGate (.toriigate.txt)"]), (TAGS, ["Tags (.txt)"]), (BOTH, ["ToriiGate (.toriigate.txt)", "Tags (.txt)"]),
                     (["Kagami tagger (.kagami.txt)", "JoyCaption (.joycaption.txt)"], ["JoyCaption (.joycaption.txt)", "Kagami tagger (.kagami.txt)"]),

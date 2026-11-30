@@ -432,6 +432,7 @@ class H(http.server.SimpleHTTPRequestHandler):
 
 
 httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+httpd.handle_error = lambda request, client_address: None   # a client that hangs up mid-file (the disk-space check) is expected
 threading.Thread(target=httpd.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{httpd.server_address[1]}"
 dest = Path(tempfile.mkdtemp()) / "model.gguf"
@@ -440,6 +441,18 @@ prog = []
 tc.download(f"{base}/model.gguf", dest, lambda n, a, b: prog.append((a, b)))
 check("download resumes a partial file and completes it exactly", dest.read_bytes() == payload and ranges == ["bytes=1000000-"]
       and prog[-1] == (len(payload), len(payload)) and not dest.with_name("model.gguf.part").exists(), (ranges, prog[-1:]))
+dest2 = Path(tempfile.mkdtemp()) / "big.gguf"
+real_usage, tc.shutil.disk_usage = tc.shutil.disk_usage, lambda p: type("U", (), {"free": 1_000_000})()
+try:
+    tc.download(f"{base}/model.gguf", dest2)
+    refused = ""
+except tc.SetupError as e:
+    refused = str(e)
+finally:
+    tc.shutil.disk_usage = real_usage
+check("a download larger than the free disk space is refused before it starts, with both sizes",
+      "not enough disk space for big.gguf" in refused and "0.0 GB free" in refused and not dest2.exists()
+      and (not dest2.with_name("big.gguf.part").exists() or dest2.with_name("big.gguf.part").stat().st_size == 0), refused)
 rt = Path(tempfile.mkdtemp()) / "llama.cpp"
 exe = tc.ensure_llama_server(platform="nt", url_template=base + "/{asset}", folder=rt)
 check("llama.cpp download (Windows build): both zips extracted into one folder, llama-server.exe found",

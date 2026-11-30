@@ -4,10 +4,11 @@ the image, so several can be kept side by side; the tag captions (<name>.txt) ar
   toriigate   <name>.toriigate.txt    ToriiGate 0.5 (Minthy/ToriiGate-0.5, a Qwen3.5-4B fine-tune for anime art, MIT)
   joycaption  <name>.joycaption.txt   JoyCaption Beta One (fancyfeast, Llama 3.1 8B + SigLIP2; photos and art alike)
   gemma4      <name>.gemma4.txt       Gemma 4 E4B (Google, Apache-2.0; a general model that follows your instructions)
+  gemma4opus  <name>.gemma4opus.txt   Gemma 4 31B fine-tuned on Claude Opus reasoning (TeichAI, Apache-2.0; 18.7 GB)
   wd          <name>.wd.txt           WD EVA02-Large tagger v3 (SmilingWolf; Danbooru tags, general + character)
   kagami      <name>.kagami.txt       Kagami-24k tagger (Redstonexs; Danbooru tags, general only)
 
-The first three are vision-language models and run in llama.cpp's llama-server from GGUF builds; the two taggers
+The first four are vision-language models and run in llama.cpp's llama-server from GGUF builds; the two taggers
 run in onnxruntime through TrainFlow's taggers.py, from the same files the trainer's Auto-Caption uses.
 
 ToriiGate: prompts come from the model's own scripts/prompts.py (bundled unmodified as prompts.py), and requests
@@ -24,6 +25,12 @@ follower", so tags are not sent to it; one known character name is, through its 
 Gemma 4: a general model with no captioning prompt of its own. The prompts here are TrainFlow's (GEMMA_PROMPTS),
 written for training captions; tags and names are passed as hints. Google's recommended sampling is used
 (temperature 1.0, top-p 0.95, top-k 64).
+
+Gemma 4 31B Opus distill (TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF, Q4_K_M): the 31B Gemma 4 fine-tuned on
+reasoning traces. Same prompts and sampling as Gemma 4 (its card gives the same sampling). Its 18.7 GB don't fit
+most cards, so it is loaded with -ngl auto: llama.cpp puts as many layers on the GPU as fit and runs the rest on
+the CPU. Its chat template thinks unless told otherwise; llama-server is started with --reasoning off (as for
+every model here) and each request says so too, and an answer that is only thinking is an error, not a caption.
 
 The prompt can be replaced with your own: a template in which {tags} and {characters} stand for the image's tag
 section and character section. For ToriiGate those are exactly what prompts.py writes; the model's own prompt for a
@@ -42,6 +49,7 @@ import io
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -75,8 +83,8 @@ except ImportError:  # the captioner copied out of the TrainFlow folder: no embe
     def namespaced_tags(items):
         return [("general", t) for t in items]
 # Which file each model writes: TrainFlow's caption_files.py is the list the trainer goes by.
-SUFFIXES = {"toriigate": ".toriigate.txt", "joycaption": ".joycaption.txt", "gemma4": ".gemma4.txt", "wd": ".wd.txt",
-            "kagami": ".kagami.txt"}
+SUFFIXES = {"toriigate": ".toriigate.txt", "joycaption": ".joycaption.txt", "gemma4": ".gemma4.txt",
+            "gemma4opus": ".gemma4opus.txt", "wd": ".wd.txt", "kagami": ".kagami.txt"}
 try:
     import caption_files
     assert all(caption_files.KIND[k].suffix == v for k, v in SUFFIXES.items()), "caption_files.py disagrees"
@@ -96,7 +104,7 @@ try:
 except ImportError:
     pass
 
-VERSION = "1.2"
+VERSION = "1.3"
 # --- llama.cpp: a pinned release (its flags are what this file uses), Windows CUDA 12.4 build (runs on Turing+)
 LLAMA_CPP_TAG = "b12211"
 LLAMA_CPP_ASSETS = (f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip")
@@ -176,6 +184,10 @@ class Captioner:
     sampling: Dict[str, float] = field(default_factory=dict)   # further request settings the model's makers give
     tag_hints: bool = False        # the model's own prompt has a place for the image's tags
     note: str = ""
+    gpu_layers: str = "all"        # llama-server's -ngl. "auto": as many layers as fit, for a model larger than most cards
+    timeout: float = 600.0         # seconds to wait for one caption
+    answer_in_reasoning: bool = False   # its chat template can put the whole answer in the thinking part: use that
+    thinking_off: bool = False     # its chat template thinks unless told not to: say so in every request as well
 
     @property
     def suffix(self) -> str:
@@ -186,7 +198,7 @@ CAPTIONERS: Dict[str, Captioner] = {c.key: c for c in (
     Captioner("toriigate", "ToriiGate 0.5 — anime art; uses your tags and character names", "vlm",
               {k: FORMAT_NOTES.get(k, "") for k in FORMATS}, "short", MODEL_REPO, MODEL_FILE, MMPROJ_FILE,
               tg.system_prompt, TEMPERATURE, MAX_TOKENS, {}, True,
-              "Qwen3.5-4B fine-tune for anime and booru art. 5.2 GB + 0.7 GB."),
+              "Qwen3.5-4B fine-tune for anime and booru art. 5.2 GB + 0.7 GB.", answer_in_reasoning=True),
     Captioner("joycaption", "JoyCaption Beta One — photos and art alike; its own fixed prompts", "vlm",
               JOY_FORMAT_NOTES, "straightforward", "concedo/llama-joycaption-beta-one-hf-llava-mmproj-gguf",
               "Llama-Joycaption-Beta-One-Hf-Llava-Q4_K.gguf", "llama-joycaption-beta-one-llava-mmproj-model-f16.gguf",
@@ -196,12 +208,21 @@ CAPTIONERS: Dict[str, Captioner] = {c.key: c for c in (
               GEMMA_FORMAT_NOTES, "short", "ggml-org/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_0.gguf",
               "mmproj-gemma-4-E4B-it-BF16.gguf", GEMMA_SYSTEM_PROMPT, 1.0, 512, {"top_p": 0.95, "top_k": 64}, True,
               "Google's Gemma 4 E4B. 4.6 GB + 1.0 GB (Q8_0, 8.0 GB, is in the same repo). The prompts are TrainFlow's."),
+    Captioner("gemma4opus", "Gemma 4 31B Opus distill — the large Gemma 4, fine-tuned on reasoning; 18.7 GB, slow", "vlm",
+              GEMMA_FORMAT_NOTES, "short", "TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF",
+              "gemma-4-31B-it-Claude-Opus-Distill.q4_k_m.gguf", "mmproj-F16.gguf", GEMMA_SYSTEM_PROMPT, 1.0, 512,
+              {"top_p": 0.95, "top_k": 64}, True,
+              "TeichAI's fine-tune of Gemma 4 31B on Claude Opus reasoning traces, Q4_K_M. **18.7 GB + 1.2 GB**: more than "
+              "most cards hold, so *GPU layers* is `auto` (as many layers on the GPU as fit, the rest on the CPU from "
+              "system RAM) and captions take longer. The prompts are TrainFlow's, the same as Gemma 4's.",
+              gpu_layers="auto", timeout=1800.0, thinking_off=True),
     Captioner("wd", "WD EVA02-Large tagger v3 — Danbooru tags, with character names", "tagger",
               TAGGER_FORMAT_NOTES, "tags", note="The trainer's tagger. 1.26 GB, shared with the trainer (models/)."),
     Captioner("kagami", "Kagami-24k tagger — Danbooru tags, 24,000 general tags, no character names", "tagger",
               TAGGER_FORMAT_NOTES, "tags", note="0.66 GB, shared with the trainer (models/)."),
 )}
 DEFAULT_CAPTIONER = "toriigate"
+GEMMA_MODELS = ("gemma4", "gemma4opus")     # these share GEMMA_PROMPTS and GEMMA_SYSTEM_PROMPT
 
 
 def captioner_of(opts_or_key) -> Captioner:
@@ -229,6 +250,9 @@ _SLOTS = re.compile(r"\{tags\}|\{characters\}")
 _FORMAT_HEAD = "# Captioning format:\n"
 _CHARS_HEAD = "# Characters on picture:"
 _THINK = re.compile(r"<think>.*?</think>\s*", re.S)
+# Gemma 4's thinking block. Its larger models write an empty one even with thinking off (their card says so);
+# llama-server normally takes it out, this is for a server that doesn't.
+_CHANNEL = re.compile(r"<\|channel>thought\n.*?<channel\|>\s*", re.S)
 _SCORE_TAG = re.compile(r"^score_\d+(?:_up)?$", re.I)
 
 
@@ -252,11 +276,11 @@ class Options:
     include_artists: bool = False
     overwrite: bool = False
     temperature: Optional[float] = None   # None: what the model's makers use (ToriiGate 0.5, JoyCaption 0.6, Gemma 4 1.0)
-    max_tokens: Optional[int] = None      # None: the model's (ToriiGate 2048, JoyCaption and Gemma 4 512)
+    max_tokens: Optional[int] = None      # None: the model's (ToriiGate 2048, JoyCaption and both Gemma 4 512)
     general_threshold: Optional[float] = None    # taggers. None: the model's (WD 0.35, Kagami 0.37)
     character_threshold: Optional[float] = None  # WD only. None: 0.85
     seed: int = -1                # -1: random each time
-    timeout: float = 600.0
+    timeout: Optional[float] = None       # seconds to wait for one caption. None: the model's (600; the 31B 1800)
     prompt: str = ""              # your own prompt template ({tags}, {characters}); empty: the model's own
     system_prompt: str = ""       # empty: the model's own
 
@@ -269,7 +293,7 @@ class ServerConfig:
     repo: str = ""                # empty: the chosen model's own repo …
     model: str = ""               # … model file (a file in repo, or a path to a local .gguf) …
     mmproj: str = ""              # … and vision projector
-    gpu_layers: str = "all"
+    gpu_layers: str = ""          # all / auto (as many as fit) / a number. Empty: the model's own (all; the 31B auto)
     ctx: int = 8192
     keep_running: bool = False
 
@@ -285,6 +309,15 @@ def caption_path(image: Path, captioner="toriigate") -> Path:
 def server_files(cfg: "ServerConfig", spec: Captioner) -> Tuple[str, str, str]:
     """(repo, model file, projector file) to load: the fields that were filled in, the model's own for the rest."""
     return (cfg.repo.strip() or spec.repo, cfg.model.strip() or spec.model, cfg.mmproj.strip() or spec.mmproj)
+
+
+def server_gpu_layers(cfg: "ServerConfig", spec: Captioner) -> str:
+    """llama-server's -ngl for this model: what was filled in, else the model's own."""
+    return str(cfg.gpu_layers or "").strip() or spec.gpu_layers
+
+
+def request_timeout(opts: "Options") -> float:
+    return float(opts.timeout or captioner_of(opts).timeout)
 
 
 def uses_tag_hints(opts: Options) -> bool:
@@ -455,7 +488,7 @@ def default_template(fmt: str, captioner: str = "toriigate", length: str = "any"
         fmt = spec.default_format
     if spec.key == "joycaption":
         return joycaption_prompt(fmt, length)
-    if spec.key == "gemma4":
+    if spec.key in GEMMA_MODELS:
         return GEMMA_PROMPTS[fmt]
     return _FORMAT_HEAD + tg.prompts_b[fmt] + "\n" + TAGS_SLOT + CHARS_SLOT
 
@@ -607,21 +640,33 @@ def request_caption(client: httpx.Client, base_url: str, image_b64: str, query: 
         ],
         "stream": False, **request_settings(opts),
     }
+    if spec.thinking_off:
+        # llama-server reads this per request (the same switch as its --reasoning off), so a server of your own that
+        # was started without that option doesn't let the model think its token limit away either.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     if int(opts.seed) >= 0:
         payload["seed"] = int(opts.seed)
     try:
-        r = client.post(f"{base_url.rstrip('/')}/v1/chat/completions", json=payload, timeout=opts.timeout)
+        r = client.post(f"{base_url.rstrip('/')}/v1/chat/completions", json=payload, timeout=request_timeout(opts))
     except httpx.TimeoutException as e:
-        raise CaptionError(f"no answer within {opts.timeout:.0f} s") from e
+        raise CaptionError(f"no answer within {request_timeout(opts):.0f} s") from e
     if r.status_code != 200:
         raise CaptionError(f"server answered {r.status_code}: {r.text[:300]}")
     data = r.json()
     choice = data["choices"][0]
     msg = choice.get("message") or {}
     text = msg.get("content") or ""
-    if not text.strip() and (msg.get("reasoning_content") or "").strip():
-        text = msg["reasoning_content"]   # a chat template that puts the whole answer in the thinking part
-    text = _THINK.sub("", text).strip()
+    text = _CHANNEL.sub("", _THINK.sub("", text)).strip()
+    thinking = (msg.get("reasoning_content") or "").strip()
+    if not text and thinking:
+        if not spec.answer_in_reasoning:
+            # A model that reasons (the 31B distill above all): its thoughts are not a caption to train on.
+            raise CaptionError(f"the model answered with thinking only ({len(thinking)} characters) and no caption"
+                               + (": it ran out of tokens while thinking — raise Max new tokens"
+                                  if choice.get("finish_reason") == "length" else "")
+                               + ". Thinking is switched off in the llama-server this tool starts (--reasoning off); "
+                                 "a server of your own needs that option too.")
+        text = thinking                   # a chat template that puts the whole answer in the thinking part
     if not text:
         raise CaptionError("the model returned an empty caption")
     return {"text": text, "finish_reason": choice.get("finish_reason"), "usage": data.get("usage") or {}}
@@ -661,6 +706,10 @@ def download(url: str, dest: Path, progress: Optional[Callable[[str, int, int], 
         if r.status_code == 200:
             have = 0                         # server ignored the range: start over
         total = have + int(r.headers.get("content-length") or 0)
+        free = shutil.disk_usage(dest.parent).free
+        if total - have > free:           # said before gigabytes are written, not when the disk runs full
+            raise SetupError(f"not enough disk space for {dest.name}: {(total - have) / 1e9:.1f} GB still to download, "
+                             f"{free / 1e9:.1f} GB free on the drive of {dest.parent}")
         with open(part, "ab" if have else "wb") as f:
             done, last = have, 0.0
             for chunk in r.iter_bytes(1 << 20):
@@ -819,7 +868,7 @@ class Session:
         self.emit = emit
         self.server: Optional[LlamaServer] = None
         self.base_url: Optional[str] = None
-        self.loaded: Optional[Tuple[str, str, str]] = None    # (repo, model, mmproj) the running server was started with
+        self.loaded: Optional[Tuple[str, ...]] = None         # (repo, model, mmproj, GPU layers) the running server was started with
         self.tagger = None                                     # a loaded taggers.OnnxTagger, between images
         self.client = httpx.Client()
 
@@ -837,7 +886,9 @@ class Session:
         if spec.kind != "vlm":
             raise SetupError(f"{spec.key} is a tagger: it doesn't run in llama-server")
         cfg = self.cfg
-        repo, model_name, mmproj_name = wanted = server_files(cfg, spec)
+        repo, model_name, mmproj_name = files = server_files(cfg, spec)
+        layers = server_gpu_layers(cfg, spec)
+        wanted = (*files, layers)
         # self.loaded is None for a server this session didn't start itself: it is taken as it is.
         if self.base_url and (self.server is None or self.server.alive()) and (cfg.mode == "external" or self.loaded in (None, wanted)):
             return self.base_url
@@ -869,8 +920,11 @@ class Session:
         self.log(f"📦 Model files ({spec.key}: {repo})…")
         model = model_file(repo, model_name, self._progress)
         mmproj = model_file(repo, mmproj_name, self._progress)
-        self.server = LlamaServer(exe, model, mmproj, cfg.gpu_layers, cfg.ctx)
-        self.log(f"🚀 Loading {model.name} + {mmproj.name} in llama-server (port {self.server.port})…")
+        self.server = LlamaServer(exe, model, mmproj, layers, cfg.ctx)
+        self.log(f"🚀 Loading {model.name} + {mmproj.name} in llama-server (port {self.server.port}, GPU layers: {layers})…")
+        if layers == "auto":
+            self.log("ℹ️ GPU layers 'auto': llama.cpp puts as many layers on the GPU as fit in its free memory and runs "
+                     "the rest on the CPU from system RAM. How it was split is in runtime/llama-server.log.")
         t0 = time.time()
         self.base_url = self.server.start(stop_event=stop_event)
         self.loaded = wanted
@@ -1075,8 +1129,8 @@ def parse_args(argv=None):
     g.add_argument("--include-artists", action="store_true", help="also pass artist tags as hints")
     g.add_argument("--overwrite", action="store_true", help="caption images that already have this model's caption file")
     g.add_argument("--limit", type=int, default=0, help="caption at most this many images")
-    g.add_argument("--temperature", type=float, default=None, help="default: the model's (toriigate 0.5, joycaption 0.6, gemma4 1.0)")
-    g.add_argument("--max-tokens", type=int, default=None, help="default: the model's (toriigate 2048, joycaption and gemma4 512)")
+    g.add_argument("--temperature", type=float, default=None, help="default: the model's (toriigate 0.5, joycaption 0.6, gemma4 and gemma4opus 1.0)")
+    g.add_argument("--max-tokens", type=int, default=None, help="default: the model's (toriigate 2048, the others 512)")
     g.add_argument("--seed", type=int, default=-1)
     g.add_argument("--general-threshold", type=float, default=None, help="wd, kagami: keep tags above this (default: wd 0.35, kagami 0.37)")
     g.add_argument("--character-threshold", type=float, default=None, help="wd: keep character tags above this (default 0.85)")
@@ -1089,13 +1143,15 @@ def parse_args(argv=None):
                    help=f"use this prompt template instead: {TAGS_SLOT} and {CHARS_SLOT} are replaced by each "
                         "image's tag and character sections (start from --show-prompt)")
     p.add_argument("--system-prompt-file", default="", help="use this system prompt instead of the model's own")
-    s = ap.add_argument_group("model and server (toriigate, joycaption, gemma4)")
+    s = ap.add_argument_group("model and server (toriigate, joycaption, gemma4, gemma4opus)")
     s.add_argument("--server-url", default="", help="use an already running llama-server (or compatible) at this URL")
     s.add_argument("--llama-server", default="", help="path to llama-server to run (default: download llama.cpp on Windows)")
     s.add_argument("--repo", default="", help="Hugging Face repo of the GGUF build (default: the model's own)")
     s.add_argument("--model", default="", help="GGUF file in --repo, or a local path (default: the model's own)")
     s.add_argument("--mmproj", default="", help="vision projector file in --repo, or a local path (default: the model's own)")
-    s.add_argument("--gpu-layers", default="all")
+    s.add_argument("--gpu-layers", default="", help="all, auto (as many as fit in the GPU's free memory) or a number "
+                                                    "(default: the model's own: auto for gemma4opus, all for the rest)")
+    s.add_argument("--timeout", type=float, default=None, help="seconds to wait for one caption (default: 600; gemma4opus 1800)")
     s.add_argument("--ctx", type=int, default=8192)
     s.add_argument("--download-only", action="store_true", help="download what --captioner needs, then exit")
     s.add_argument("--list-files", action="store_true", help="list the .gguf files in the model's repo and exit")
@@ -1136,7 +1192,7 @@ def main(argv=None) -> int:
     opts = Options(captioner=a.captioner, format=a.format, length=a.length, names=a.names, characters=a.characters,
                    use_tags=not a.no_tags, tag_style=a.tag_style, include_artists=a.include_artists, overwrite=a.overwrite,
                    temperature=a.temperature, max_tokens=a.max_tokens, seed=a.seed, prompt=prompt, system_prompt=system,
-                   general_threshold=a.general_threshold, character_threshold=a.character_threshold)
+                   general_threshold=a.general_threshold, character_threshold=a.character_threshold, timeout=a.timeout)
     cfg = ServerConfig(mode="external" if a.server_url else ("local" if a.llama_server else "auto"),
                        llama_server=a.llama_server, url=a.server_url, repo=a.repo, model=a.model, mmproj=a.mmproj,
                        gpu_layers=a.gpu_layers, ctx=a.ctx)
