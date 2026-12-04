@@ -3,6 +3,45 @@
 All notable changes to this fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/Anima-TrainFlow) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.20] - 2026-11-29
+
+A sixth model in the captioner: a 31B Gemma 4 fine-tune, with what a model that size and of that kind needs.
+
+**Updating from 1.19:** no new dependencies; just replace the files. Nothing is downloaded until you choose the new model.
+
+### Added
+- **Captioner: Gemma 4 31B Opus distill**, [TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF](https://huggingface.co/TeichAI/gemma-4-31B-it-Claude-Opus-Distill-GGUF) in its `Q4_K_M` build, with the `mmproj-F16.gguf` vision file from the same repo.
+  - **Writes `<name>.gemma4opus.txt`**, next to whatever the other models wrote.
+  - **Asked as Gemma 4 E4B is:** the same two formats (`short`, `long`), this fork's prompts, tags and names as hints, temperature 1.0, top-p 0.95, top-k 64, up to 512 new tokens. Its card gives the same sampling values.
+  - **Size:** 18.7 GB + 1.2 GB. Command line: `--captioner gemma4opus`.
+- **GPU layers `auto`**, the setting this model is loaded with: llama.cpp puts as many layers on the GPU as fit in its free memory and runs the rest on the CPU, from system RAM.
+  - Choosing a model in the page sets the *GPU layers* box to that model's own: `auto` for this one, `all` for the others. The box and `--gpu-layers` still take `all`, `auto` or a number.
+  - The log says which setting a model was loaded with.
+- **Thinking stays off for it.** The model was trained on reasoning traces and its chat template thinks unless told not to.
+  - llama-server was already started with `--reasoning off`. Each request to this model now says so as well, which covers a server of your own.
+  - Gemma 4's larger models write an empty thinking block before the answer even with thinking off. If one reaches the caption it is taken out.
+- **A longer wait:** 30 minutes for a caption from this model before it counts as failed (the others: 10). `--timeout` sets it on the command line.
+- **Trainer:** `.gemma4opus.txt` is a caption file like the others. MOSS-Image *Caption Source* has a tick box for it, and Rename, the duplicate check and Inspect Dataset carry it with its image.
+
+### Changed
+- **An answer that is only thinking is no longer written as a caption** by JoyCaption or either Gemma 4: the image is counted as failed and the log says why. ToriiGate keeps the old behaviour, because its chat template can put the whole answer there.
+- **A download that won't fit on the disk is refused before it starts**, with the size still to fetch and the space that is free. It used to fail when the disk ran full.
+
+### Tests
+- `test_captioner_models.py` (20 new checks): the model's files, prompts, sampling, GPU layers and time limit; llama-server's command for it; one model loaded at a time with the right GPU layers; its requests and its file against the stand-in server; the thinking block taken out; a thinking-only answer refused for every model but ToriiGate; the page's switching.
+- `e2e/test_captioner_ui.py` (2 new checks): choosing the model in the served page, and 🔍 Try one image with it.
+- `test_toriigate_captioner.py` (1 new check): a download larger than the free disk space.
+- `test_caption_files.py`, `test_moss.py`: the seventh kind of caption file in the trainer.
+
+### Verified
+- `tests/run_all.py` on Linux with Python 3.10: 26 scripts, the four trainer scripts with the trainer's packages.
+- **The files:** both exist under the names and sizes used. Read from their headers: architecture `gemma4`, 60 blocks, `Q4_K_M`; every architecture value equal to Google's 31B build from ggml-org, and the same for the vision file.
+- **The chat template** differs from Google's. Rendered for this tool's kind of request with thinking off, both give the same prompt, character for character. With nothing said, Google's leaves thinking off and this one turns it on. Rendered with Python's Jinja2, not llama.cpp's own engine.
+- **In the source of llama.cpp `b12211`**, the release the captioner downloads: `-ngl auto` exists and its memory fitting counts the vision file; `--reasoning off` and a request's `chat_template_kwargs` both set the template's thinking switch; an image reaches the template as text, so the template's own image handling is not used.
+- **Not run: the model itself.** Not checked: that it loads, how llama.cpp splits it on an 11 GB card, how long a caption takes, whether it stays out of thinking, and what its captions look like. The prompts are untried on it.
+- **Not checked:** whether this fine-tune captions better than Google's 31B or the E4B. Its card lists coding, science, research and general instruction-following; it makes no claim about images.
+- **Not run:** the browser test (the captioner page is not covered by it; the trainer's *Caption Source* gained a tick box).
+
 ## [1.19] - 2026-11-29
 
 A choice of captioning models. The captioner gains JoyCaption, Gemma 4 and two taggers next to ToriiGate, each writing its own file; the trainer's Auto-Caption gains the Kagami tagger; and a MOSS-Image run can train on any of the files.

@@ -1,4 +1,5 @@
-"""Web UI for the captioner (python captioner_ui.py): ToriiGate, JoyCaption, Gemma 4, and the WD and Kagami taggers.
+"""Web UI for the captioner (python captioner_ui.py): ToriiGate, JoyCaption, Gemma 4 (E4B and the 31B Opus distill),
+and the WD and Kagami taggers.
 The work runs in a background thread, so refreshing or closing the page doesn't stop it; the page polls for progress."""
 from __future__ import annotations
 
@@ -191,6 +192,7 @@ def split_values(values) -> tuple:
     opts.length = str(opts.length or "any")
     cfg = tc.ServerConfig(**{k: v[k] for k in SERVER_KEYS})
     cfg.repo, cfg.model, cfg.mmproj = (str(x or "") for x in (cfg.repo, cfg.model, cfg.mmproj))
+    cfg.gpu_layers = str(cfg.gpu_layers or "").strip()
     cfg.ctx = int(cfg.ctx or 8192)
     return v, opts, cfg
 
@@ -396,6 +398,7 @@ def captioner_changed(key):
             gr.update(visible=spec.key == "joycaption"), gr.update(visible=vlm), gr.update(visible=not vlm),
             gr.update(value=spec.repo), gr.update(value=spec.model, choices=[spec.model] if spec.model else []),
             gr.update(value=spec.mmproj, choices=[spec.mmproj] if spec.mmproj else []),
+            gr.update(value=spec.gpu_layers),
             gr.update(label=f"Overwrite existing {spec.suffix}"),
             gr.update(value=None, label=f"General tags threshold (empty = the model's own{f': {gen:g}' if gen is not None else ''})"),
             gr.update(value=None, interactive=spec.key != "kagami"),
@@ -489,7 +492,8 @@ def build_ui():
                             mmproj = gr.Dropdown(label="Vision projector (mmproj)", value=files[2], choices=[files[2]] if files[2] else [],
                                                  allow_custom_value=True)
                         with gr.Row(equal_height=True):
-                            gpu_layers = gr.Textbox(label="GPU layers", value=s["gpu_layers"])
+                            gpu_layers = gr.Textbox(label="GPU layers: all, auto (as many as fit) or a number",
+                                                    value=tc.server_gpu_layers(tc.ServerConfig(gpu_layers=s["gpu_layers"] or ""), spec))
                             ctx = gr.Number(label="Context size", value=s["ctx"], precision=0, minimum=2048)
                 with gr.Row(equal_height=True):
                     keep_running = gr.Checkbox(label="Keep the model loaded between runs", value=s["keep_running"])
@@ -527,7 +531,7 @@ def build_ui():
         load_prompt_btn.click(load_prompt, [fmt, captioner, length], [prompt, system_prompt], api_name="load_prompt")
         clear_prompt_btn.click(clear_prompt, None, [prompt, system_prompt], api_name="clear_prompt")
         captioner.input(captioner_changed, [captioner],
-                        [note, fmt, joy_box, vlm_box, tagger_box, repo, model, mmproj, overwrite, general_threshold,
+                        [note, fmt, joy_box, vlm_box, tagger_box, repo, model, mmproj, gpu_layers, overwrite, general_threshold,
                          character_threshold, temperature, max_tokens, system_prompt],
                         show_progress="hidden", api_name="captioner_changed")
         outputs = [log, status, preview, caption, query, seen]
@@ -537,7 +541,7 @@ def build_ui():
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Web UI for the captioner (ToriiGate, JoyCaption, Gemma 4, WD and Kagami taggers)")
+    ap = argparse.ArgumentParser(description="Web UI for the captioner (ToriiGate, JoyCaption, Gemma 4, the WD and Kagami taggers)")
     ap.add_argument("--port", type=int, default=None, help="default: the first free port from 7860")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to open it to your network (no password!)")
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser tab")

@@ -14,19 +14,20 @@ from _harness import REPO, bucket, check, drain, finish, load_app, sample_images
 sys.path.insert(0, str(REPO))
 import caption_files as cf  # noqa: E402
 
-SUFFIXES = [".toriigate.txt", ".joycaption.txt", ".gemma4.txt", ".wd.txt", ".kagami.txt"]
+SUFFIXES = [".toriigate.txt", ".joycaption.txt", ".gemma4.txt", ".gemma4opus.txt", ".wd.txt", ".kagami.txt"]
 
 # --- the list ---------------------------------------------------------------------------------------------------------------
-check("six kinds of caption file: the tag caption and one per captioner model",
+check("seven kinds of caption file: the tag caption and one per captioner model",
       [(k.key, k.suffix) for k in cf.CAPTION_KINDS] == [("toriigate", ".toriigate.txt"), ("joycaption", ".joycaption.txt"), ("gemma4", ".gemma4.txt"),
-                                                        ("tags", ".txt"), ("wd", ".wd.txt"), ("kagami", ".kagami.txt")])
-check("the three vision-language models write sentences, the taggers and .txt tags",
-      [k.natural_language for k in cf.CAPTION_KINDS] == [True, True, True, False, False, False])
+                                                        ("gemma4opus", ".gemma4opus.txt"), ("tags", ".txt"), ("wd", ".wd.txt"), ("kagami", ".kagami.txt")])
+check("the four vision-language models write sentences, the taggers and .txt tags",
+      [k.natural_language for k in cf.CAPTION_KINDS] == [True, True, True, True, False, False, False])
 check("everything but the plain .txt rides along with its image", list(cf.COMPANION_SUFFIXES) == SUFFIXES)
 check("caption_file: next to the image, the image's extension dropped",
       [cf.caption_file(Path("ds/my.pic.jpeg"), k).name for k in ("tags", "kagami", "joycaption")] == ["my.pic.txt", "my.pic.kagami.txt", "my.pic.joycaption.txt"])
 check("companion_of: which image and model a file name belongs to, in any letter case; a plain .txt is none",
       cf.companion_of("Cat.WD.TXT")[0] == "Cat" and cf.companion_of("Cat.WD.TXT")[1].key == "wd" and cf.companion_of("a.b.gemma4.txt")[0] == "a.b"
+      and cf.companion_of("a.gemma4opus.txt")[1].key == "gemma4opus" and cf.companion_of("a.gemma4.txt")[1].key == "gemma4"
       and cf.companion_of("cat.txt") is None and cf.companion_of("cat.png") is None and cf.companion_of(".kagami.txt") is None)
 check("owner_stem: an image really named 'cat.wd' keeps 'cat.wd.txt' as its tag caption",
       cf.owner_stem("cat.wd.txt", {"cat"})[1].key == "wd" and cf.owner_stem("cat.wd.txt", {"cat", "cat.wd"}) == ("cat.wd", None)
@@ -51,12 +52,12 @@ for n in ("b", "a"):
     for sfx in SUFFIXES:
         (d / f"{n}{sfx}").write_text(f"{sfx} of {n}\nsecond line", encoding="utf-8")
 out = drain(g, g["inspect_dataset"](str(d), "kw"))
-check("inspector: each model's captions are counted by kind", all(f"2/2 image(s) have a {'natural-language' if s in SUFFIXES[:3] else 'tag'} caption from the captioner ({s}"
+check("inspector: each model's captions are counted by kind", all(f"2/2 image(s) have a {'natural-language' if s in SUFFIXES[:4] else 'tag'} caption from the captioner ({s}"
                                                                  in out for s in SUFFIXES), [l for l in out.splitlines() if "captioner" in l])
 check("…and none is taken for a tag caption: no orphans, no multi-line warnings, tag statistics from the two .txt only",
       "with no image" not in out and "more than one line" not in out and ("Captions: 2 " in out or "Captions: 2 |" in out), out.splitlines()[:3])
 drain(g, g["rename_dataset_sequential"](str(d)))
-check("Rename to Numbers renames all five with their image",
+check("Rename to Numbers renames all six with their image",
       all((d / f"001{s}").read_text(encoding="utf-8").startswith(f"{s} of a") and (d / f"002{s}").read_text(encoding="utf-8").startswith(f"{s} of b")
           and not (d / f"a{s}").exists() for s in SUFFIXES) and (d / "001.txt").exists(), sorted(p.name for p in d.iterdir()))
 (d / "zz.kagami.txt").write_text("x", encoding="utf-8")

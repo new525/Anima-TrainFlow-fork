@@ -3,6 +3,7 @@
 answers with a caption describing what it received. Every request is appended to FAKE_LLAMA_RECORD as JSON.
 
 FAKE_LLAMA_MODE: normal | reasoning (answer only in reasoning_content) | think (answer wrapped in <think>…</think>)
+                 | channel (answer after Gemma 4's empty thinking block) | reasoning_length (reasoning only, cut off)
                  | length (finish_reason "length") | error (HTTP 500) | crash_after:N (exit after N requests)
                  | die_loading (exit while loading)
 FAKE_LLAMA_LOAD: seconds of "loading" before /health says 200 (default 1).
@@ -64,7 +65,8 @@ class Handler(BaseHTTPRequestHandler):
         info = {"system": system["content"][0]["text"], "query": part_txt["text"], "image_size": im.size,
                 "image_format": im.format, "image_mode": im.mode, "pixel00": im.convert("RGB").getpixel((0, 0)),
                 "temperature": req.get("temperature"), "max_tokens": req.get("max_tokens"), "seed": req.get("seed"),
-                "top_p": req.get("top_p"), "top_k": req.get("top_k")}
+                "top_p": req.get("top_p"), "top_k": req.get("top_k"),
+                "chat_template_kwargs": req.get("chat_template_kwargs")}
         if RECORD:
             with open(RECORD, "a", encoding="utf-8") as f:
                 f.write(json.dumps(info) + "\n")
@@ -76,11 +78,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {"error": {"message": "fake failure"}})
         text = f"A caption for a {im.size[0]}x{im.size[1]} image."
         msg = {"role": "assistant", "content": text}
-        if MODE == "reasoning":
+        if MODE in ("reasoning", "reasoning_length"):
             msg = {"role": "assistant", "content": "", "reasoning_content": text}
         elif MODE == "think":
             msg = {"role": "assistant", "content": f"<think>pondering</think>\n{text}"}
-        finish = "length" if MODE == "length" else "stop"
+        elif MODE == "channel":
+            msg = {"role": "assistant", "content": f"<|channel>thought\n<channel|>{text}"}
+        finish = "length" if MODE in ("length", "reasoning_length") else "stop"
         self.reply(200, {"choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                          "usage": {"prompt_tokens": 1100, "completion_tokens": 12, "total_tokens": 1112}})
 

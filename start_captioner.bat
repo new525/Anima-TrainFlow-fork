@@ -11,7 +11,7 @@ if not exist "%PY_EXE%" (
     exit
 )
 
-echo Starting the captioner (ToriiGate, JoyCaption, Gemma 4, WD and Kagami taggers)...
+echo Starting the captioner (ToriiGate, JoyCaption, Gemma 4, the WD and Kagami taggers)...
 echo (first use downloads llama.cpp and the model you choose: see tools\toriigate-captioner\README.md)
 echo.
 

@@ -4,7 +4,8 @@
     image.txt             tags, the file Anima trains on (written by the trainer's Auto-Caption, or by you)
     image.toriigate.txt   ToriiGate 0.5      )
     image.joycaption.txt  JoyCaption          ) natural language, written by the captioner
-    image.gemma4.txt      Gemma 4            )
+    image.gemma4.txt      Gemma 4 E4B        )
+    image.gemma4opus.txt  Gemma 4 31B, Opus distill )
     image.wd.txt          WD EVA02 tagger    ) tags, written by the captioner
     image.kagami.txt      Kagami-24k tagger  )
 
@@ -31,6 +32,8 @@ CAPTION_KINDS: Tuple[CaptionKind, ...] = (
     CaptionKind("toriigate", ".toriigate.txt", "ToriiGate (.toriigate.txt)", True, "ToriiGate"),
     CaptionKind("joycaption", ".joycaption.txt", "JoyCaption (.joycaption.txt)", True, "JoyCaption"),
     CaptionKind("gemma4", ".gemma4.txt", "Gemma 4 (.gemma4.txt)", True, "Gemma 4"),
+    CaptionKind("gemma4opus", ".gemma4opus.txt", "Gemma 4 31B Opus distill (.gemma4opus.txt)", True,
+                "Gemma 4 31B Opus distill"),
     CaptionKind("tags", ".txt", "Tags (.txt)", False, "tag"),
     CaptionKind("wd", ".wd.txt", "WD tagger (.wd.txt)", False, "WD tagger"),
     CaptionKind("kagami", ".kagami.txt", "Kagami tagger (.kagami.txt)", False, "Kagami tagger"),
