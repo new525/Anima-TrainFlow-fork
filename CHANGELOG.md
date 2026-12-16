@@ -3,6 +3,37 @@
 All notable changes to this fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/Anima-TrainFlow) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.21] - 2026-12-16
+
+Auto-Caption can add the tagger's tags to captions that have too few.
+
+**Updating from 1.20:** no new dependencies; just replace the files. The new number starts at 0, which is off: until you set it, Auto-Caption does exactly what it did.
+
+### Added
+- **Trainer, Auto-Caption Dataset: *Add the tagger's tags to captions with fewer than this many tags*.** With a number above 0, *Create .txt captions* also sends short captions to the chosen tagger (WD or Kagami) and appends what it finds.
+  - **Which captions count:** a `.txt` that is already there, and a caption the same run has just made from embedded tags. Tags are counted by commas; fewer than your number is short.
+  - **What is appended:** every tag the tagger gives above its thresholds that the caption doesn't have yet, after the caption's own tags. The caption's own text is kept as written.
+  - **No tag twice:** a tag counts as present whatever its letter case, `_` or space, `\(` or `(`. So `Long_Hair` in the caption keeps the tagger's `long hair` out.
+  - **Existing `.txt` files are changed without *Overwrite*.** That is the point of the option, and the reason for the next line.
+  - **A record first:** before any caption is changed, all the short captions as they are go to `caption_additions_<time>.json` in the dataset folder, with the tagger and the number used. If nothing ends up changed, the file is removed again.
+  - **The log** says how many captions are short before the tagger loads, then how many got tags, how many tags in all, how many got none, and one example.
+- The number is saved with the other settings.
+
+### Unchanged
+- With the number at 0: no caption that exists is touched unless *Overwrite* is ticked, and the tagger is loaded only for images with no caption and no embedded tags.
+- With *Overwrite* ticked, existing captions are replaced as before.
+- Images without any caption get the tagger's whole caption as before.
+- The captioner is not involved: its taggers still write `<name>.wd.txt` and `<name>.kagami.txt` and leave `<name>.txt` alone.
+
+### Tests
+- **New, `test_tag_additions.py`** (37 checks): joining the two tag lists; off by default; existing captions below, at and above the number; empty and prose `.txt` files; captions from embedded tags; images without captions alongside; a second run; *Overwrite*; a tagger that won't load and an image that won't open; the record file; the number as saved and as typed.
+- `test_moss.py`, `e2e/test_e2e.py`: the new setting's place in the settings list and in the button's inputs.
+
+### Verified
+- `tests/run_all.py` on Linux with Python 3.10: 27 scripts, the four trainer scripts with the trainer's packages.
+- **Run for real with both taggers** on the CPU, the models downloaded by the app itself: short captions holding two of the tagger's own tags in another spelling plus one tag of mine came back with mine first, no tag twice, and exactly the tagger's remaining tags in its order. One record file per run.
+- **Not run:** on a GPU, on Windows, or through the page in a browser (the browser test needs Node, which this environment lacks). The page's part is one number field wired to the button.
+
 ## [1.20] - 2026-11-29
 
 A sixth model in the captioner: a 31B Gemma 4 fine-tune, with what a model that size and of that kind needs.

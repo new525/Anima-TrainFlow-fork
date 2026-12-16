@@ -275,13 +275,13 @@ check("a tokenizer folder that doesn't exist is reported", "Tokenizer folder not
 defaults = g["DEFAULT_SETTINGS"]
 keys = list(defaults)
 check("MOSS-Image settings come after every earlier key (settings are matched to UI components by position)",
-      keys.index("model_family") == keys.index("network_alpha") + 1 and all(k.startswith("moss_") for k in keys[keys.index("model_family") + 1:-1])
-      and keys[-1] == "tagger_model", keys[-16:])
+      keys.index("model_family") == keys.index("network_alpha") + 1 and all(k.startswith("moss_") for k in keys[keys.index("model_family") + 1:-2])
+      and keys[-2:] == ["tagger_model", "tagger_add_below"], keys[-16:])
 check("defaults: Anima stays the model; MOSS-Image starts with INT8 files, block swap 20 and the official preview settings",
       defaults["model_family"] == ANIMA and defaults["moss_convrot_int8"] and defaults["moss_convrot_int8_te"] and defaults["moss_blocks_to_swap"] == 20
       and defaults["moss_dit_path"].endswith("moss_image_base_int8_convrot.safetensors") and defaults["moss_te_path"].endswith("qwen3.5_9b_int8_convrot.safetensors")
       and (defaults["moss_neg_prompt"], defaults["moss_sample_steps_gen"], defaults["moss_sample_cfg"]) == ("", 50, 3.0))
-old = {k: v for k, v in defaults.items() if k not in ("model_family", "tagger_model") and not k.startswith("moss_")}
+old = {k: v for k, v in defaults.items() if k not in ("model_family", "tagger_model", "tagger_add_below") and not k.startswith("moss_")}
 old["trigger_word"] = "from_1_13"
 g["SETTINGS_FILE"].write_text(json.dumps(old), encoding="utf-8")
 loaded = g["load_settings"]()
