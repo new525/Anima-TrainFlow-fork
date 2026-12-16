@@ -311,7 +311,7 @@ try:
     _, out = call("start_training", args(steps=100, kw="kw3"))
     check("training refused while bucketing works on its dataset", "still running on this dataset" in out[0].splitlines()[-1]
           and not (OUT / "kw3").exists(), out[0].splitlines()[-1])
-    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True, "wd"])[1][0].splitlines()[-1]
+    second = call("start_tagging", [str(DS), 0.35, 0.85, False, True, "wd", 5])[1][0].splitlines()[-1]
     check("second tool refused while one runs", "still running" in second, second)
     for _ in range(60):
         time.sleep(0.5); p = poll(call)

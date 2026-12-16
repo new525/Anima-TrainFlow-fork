@@ -900,6 +900,7 @@ DEFAULT_SETTINGS = {
     "moss_sample_steps_gen": 50,
     "moss_sample_cfg": 3.0,
     "tagger_model": DEFAULT_TAGGER,
+    "tagger_add_below": 0,     # Auto-Caption: captions with fewer tags than this get the tagger's added. 0 = off
 }
 _settings_lock = threading.Lock()
 
@@ -926,6 +927,7 @@ def load_settings():
     settings["moss_caption_source"] = caption_source_labels(settings.get("moss_caption_source"))   # up to 1.18: one of three texts
     if settings.get("tagger_model") not in TAGGERS:
         settings["tagger_model"] = DEFAULT_TAGGER
+    settings["tagger_add_below"] = max(0, whole_number(settings.get("tagger_add_below"), 0))
     return settings
 
 def save_settings(settings_dict):
@@ -2324,10 +2326,36 @@ def tagger_for(key: str) -> OnnxTagger:
 # GUI EXECUTOR FUNCTIONS
 # ==========================================
 
-def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER):
+def tag_key(tag: str) -> str:
+    """What makes two spellings the same tag: letter case, _ or space, and \\( or ( don't."""
+    return re.sub(r"\s+", " ", tag.replace("\\(", "(").replace("\\)", ")").replace("_", " ")).strip().lower()
+
+
+def add_new_tags(caption: str, more: List[str]) -> Tuple[str, List[str]]:
+    """(the caption with those of `more` it doesn't have yet appended, the tags that were appended). What the caption
+    holds stays as it is, in its place; with nothing to add, the caption comes back unchanged."""
+    have = {tag_key(t) for t in split_tags(caption)}
+    added = []
+    for t in more:
+        if tag_key(t) and tag_key(t) not in have:
+            have.add(tag_key(t))
+            added.append(t)
+    if not added:
+        return caption, []
+    base = caption.strip().rstrip(",").rstrip()
+    return (base + ", " if base else "") + ", ".join(added), added
+
+
+def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER,
+                     add_below=0):
     """Write <name>.txt, the tag caption training reads, for images that have none: from tags embedded in the image
     where there are any, from the chosen tagger for the rest. (The captioner writes each model's captions to a file of
-    their own; here the result is the training caption whichever tagger made it.)"""
+    their own; here the result is the training caption whichever tagger made it.)
+
+    add_below > 0: a caption with fewer tags than that, one that was already there or one just made from embedded
+    tags, also gets the tagger's tags, appended after its own. What it held is kept, and the captions as they were
+    go to caption_additions_<time>.json first."""
+    add_below = max(0, whole_number(add_below, 0))
     try:
         tagger = tagger_for(tagger_model or DEFAULT_TAGGER)
     except ValueError as e:
@@ -2345,28 +2373,40 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
     all_files = [f for f in Path(dataset_dir).glob('*') if f.is_file() and f.suffix.lower() in valid_exts]
     
     image_files = []
+    short_files = []      # captions with fewer than add_below tags: the tagger adds to them
     skipped = 0
     for f in all_files:
         if f.with_suffix('.txt').exists() and not overwrite:
+            if add_below:
+                try:
+                    n_tags = len(split_tags(f.with_suffix('.txt').read_text(encoding="utf-8", errors="replace")))
+                except OSError:
+                    n_tags = add_below      # unreadable: left alone
+                if n_tags < add_below:
+                    short_files.append(f)
+                    continue
             skipped += 1
         else:
             image_files.append(f)
+    n_short_existing = len(short_files)
 
     media = unconverted_media(Path(dataset_dir))
-    if not image_files and skipped == 0:
+    if not image_files and not short_files and skipped == 0:
         console.append("❌ Tagger Error: No images found!" + (f" ({len(media)} video/GIF/other-format file(s) found: run ✂️ Start Bucketing first to turn them into images.)" if media else ""))
         yield console.text()
         return
     if media:
         console.append(f"ℹ️ Skipping {len(media)} video/GIF/other-format file(s): ✂️ Start Bucketing turns them into images, which can then be captioned.")
         
-    if not image_files and skipped > 0:
-        console.append(f"ℹ️ All images already have captions. Skipped: {skipped}")
+    if not image_files and not short_files and skipped > 0:
+        console.append(f"ℹ️ All images already have captions" + (f" with {add_below} tags or more" if add_below else "") + f". Skipped: {skipped}")
         yield console.text()
         return
 
+    if n_short_existing:
+        console.append(f"🏷️ {n_short_existing} existing caption(s) have fewer than {add_below} tags: the {tagger_name} adds its tags to them.")
     from_embedded = 0
-    if use_embedded:
+    if use_embedded and image_files:
         console.append(f"🔎 Looking for tags embedded in {len(image_files)} image(s) (Grabber/exiftool/Windows keywords)...")
         yield console.text()
         index = EmbeddedTagIndex(Path(dataset_dir))
@@ -2383,6 +2423,8 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
                 from_embedded += 1
                 by_source[src] = by_source.get(src, 0) + 1
                 example = example or (f.name, caption)
+                if add_below and len(split_tags(caption)) < add_below:
+                    short_files.append(f)
             else:
                 remaining.append(f)
             if n % 25 == 0:
@@ -2395,11 +2437,15 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
             console.append(f"   e.g. {example[0]}: {example[1][:160]}{'…' if len(example[1]) > 160 else ''}")
         else:
             console.append("ℹ️ No embedded tags found.")
-        if not image_files:
+        if len(short_files) > n_short_existing:
+            console.append(f"🏷️ {len(short_files) - n_short_existing} of the captions from embedded tags have fewer than {add_below} tags: "
+                           f"the {tagger_name} adds its tags to them.")
+        if not image_files and not short_files:
             console.append(f"✅ Tagging complete! From embedded tags: {from_embedded} | Skipped: {skipped} ({tagger_name} not needed)")
             yield console.text()
             return
-        console.append(f"🏷️ {len(image_files)} image(s) without embedded tags go to the {tagger_name}.")
+        if image_files:
+            console.append(f"🏷️ {len(image_files)} image(s) without embedded tags go to the {tagger_name}.")
 
     console.append(f"🏷️ Initializing {'WD-Tagger' if tagger.spec.key == 'wd' else tagger.spec.label} (Multi-threaded)...")
     yield console.text()
@@ -2415,19 +2461,57 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
             console.append(f"ℹ️ {tagger.spec.label} has general tags only: no character names, and the Character Tags Threshold isn't used.")
         mode = tagger.load_model()
         console.append(f"🚀 Model loaded using: {mode}")
-        console.append(f"⚙️ Processing {len(image_files)} images in 4 threads... (Skipped: {skipped})")
+        # What the short captions held, written down before any of them is changed.
+        before = {}
+        for f in short_files:
+            try:
+                before[f.with_suffix(".txt").name] = f.with_suffix(".txt").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        short_files = [f for f in short_files if f.with_suffix(".txt").name in before]
+        record_file = None
+        if before:
+            stamp, n = time.strftime('%Y%m%d_%H%M%S'), 1
+            record_file = Path(dataset_dir) / f"caption_additions_{stamp}.json"
+            while record_file.exists():           # a second run within the same second: never replace an earlier record
+                n += 1
+                record_file = Path(dataset_dir) / f"caption_additions_{stamp}_{n}.json"
+            record = {"what": "Auto-Caption added tagger tags to captions with fewer tags than 'fewer_than'. "
+                              "'before' is each caption as it was.",
+                      "tagger": tagger.spec.label, "fewer_than": add_below, "before": before}
+            record_file.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+            console.append(f"📝 The {len(before)} caption(s) as they are now: {record_file.name}")
+        console.append(f"⚙️ Processing {len(image_files) + len(short_files)} images in 4 threads... (Skipped: {skipped})")
         yield console.text()
 
         processed_count = 0
-        total_to_process = len(image_files)
+        total_to_process = len(image_files) + len(short_files)
         lock = threading.Lock()
+        added_to, tags_added, nothing_new, example_added = 0, 0, 0, None
+        adding = {f for f in short_files}
 
         def process_single_image(img_path):
-            nonlocal processed_count
+            nonlocal processed_count, added_to, tags_added, nothing_new, example_added
             try:
                 with Image.open(img_path) as img:
                     upright = ImageOps.exif_transpose(img)  # tag what the photo actually shows
                     tags = tagger.predict(upright, gen_thresh, char_thresh)
+                if img_path in adding:
+                    txt = img_path.with_suffix('.txt')
+                    caption, added = add_new_tags(before[txt.name], split_tags(tags))
+                    if added:
+                        tmp = txt.with_name(txt.stem + ".txt.part")
+                        tmp.write_text(caption, encoding="utf-8")
+                        os.replace(tmp, txt)
+                    with lock:
+                        processed_count += 1
+                        if added:
+                            added_to += 1
+                            tags_added += len(added)
+                            example_added = example_added or (img_path.name, len(split_tags(before[txt.name])), added)
+                        else:
+                            nothing_new += 1
+                    return None
                 with open(img_path.with_suffix('.txt'), 'w', encoding='utf-8') as f:
                     f.write(tags)
                 with lock:
@@ -2437,7 +2521,7 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
                 return f"⚠️ Error {img_path.name}: {str(e)}"
 
         with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [executor.submit(process_single_image, path) for path in image_files]
+            futures = [executor.submit(process_single_image, path) for path in image_files + short_files]
             
             for future in as_completed(futures):
                 error_msg = future.result()
@@ -2448,7 +2532,17 @@ def run_auto_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedd
                     console.replace_last_if(msg, "Tag Progress:")
                     yield console.text()
 
-        console.append(f"✅ Tagging complete! Processed: {processed_count}" + (f" | From embedded tags: {from_embedded}" if from_embedded else "") + f" | Skipped: {skipped}")
+        if short_files:
+            console.append(f"➕ Tags added to {added_to} caption(s) that had fewer than {add_below}: {tags_added} tag(s) in all"
+                           + (f"; {nothing_new} got none (the {tagger_name} found nothing they lacked)" if nothing_new else "") + ".")
+            if example_added:
+                shown = ", ".join(example_added[2])
+                console.append(f"   e.g. {example_added[0]} ({example_added[1]} tag(s) before): + {shown[:160]}{'…' if len(shown) > 160 else ''}")
+            if record_file is not None and not added_to:
+                record_file.unlink(missing_ok=True)      # nothing was changed: no record needed
+        console.append(f"✅ Tagging complete! Processed: {processed_count - added_to - nothing_new}"
+                       + (f" | Tags added to: {added_to}" if short_files else "")
+                       + (f" | From embedded tags: {from_embedded}" if from_embedded else "") + f" | Skipped: {skipped}")
         
     except Exception as e:
         console.append(f"❌ Critical Tagger Error: {str(e)}")
@@ -2639,9 +2733,9 @@ def start_bucketing(dataset_dir, side_min, side_max, convert_other=True, set_asi
                       folder=dataset_dir)
 
 
-def start_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER):
+def start_tagging(dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded=True, tagger_model=DEFAULT_TAGGER, add_below=0):
     return start_tool("Auto-captioning", run_auto_tagging, dataset_dir, gen_thresh, char_thresh, overwrite, use_embedded,
-                      tagger_model, folder=dataset_dir)
+                      tagger_model, add_below, folder=dataset_dir)
 
 
 def tagger_changed(tagger_model):
@@ -4011,6 +4105,9 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
                     label="Use tags embedded in the images first (Grabber / exiftool / Windows keywords), the tagger for the rest",
                     value=cs.get("use_embedded_tags", True),
                 )
+                tagger_add_below_input = gr.Number(
+                    label="Add the tagger's tags to captions with fewer than this many tags (existing .txt and embedded tags; 0 = off)",
+                    value=cs.get("tagger_add_below", 0), precision=0, minimum=0)
                 with gr.Row():
                     inspect_btn = gr.Button("🔎 Inspect Dataset", variant="secondary")
                 
@@ -4060,7 +4157,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     all_settings_list = training_inputs + [
         side_min_input, side_max_input, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite, save_resume_state_input,
         blocks_swap_input, convert_other_input, use_embedded_input, dup_aside_input, alpha_input,
-    ] + moss_inputs + [tagger_model_input]
+    ] + moss_inputs + [tagger_model_input, tagger_add_below_input]
     assert len(all_settings_list) == len(DEFAULT_SETTINGS), "settings keys and UI components are out of sync"
 
     def load_state_on_refresh():
@@ -4092,7 +4189,7 @@ with gr.Blocks(title="Anima TrainFlow: Easy LoRA Trainer for Anima 2B and MOSS-I
     crop_btn.click(fn=start_bucketing, inputs=[dataset_path, side_min_input, side_max_input, convert_other_input, dup_aside_input], outputs=[output_log])
     open_ds_btn.click(fn=open_dataset_folder_ui, inputs=[dataset_path], outputs=[output_log])
     tagger_btn.click(fn=start_tagging, inputs=[dataset_path, tagger_gen_thresh, tagger_char_thresh, tagger_overwrite, use_embedded_input,
-                                               tagger_model_input], outputs=[output_log])
+                                               tagger_model_input, tagger_add_below_input], outputs=[output_log])
     tagger_model_input.input(fn=tagger_changed, inputs=[tagger_model_input], outputs=[tagger_gen_thresh, tagger_char_thresh],
                              show_progress="hidden")
     rename_btn.click(fn=start_rename, inputs=[dataset_path], outputs=[output_log])

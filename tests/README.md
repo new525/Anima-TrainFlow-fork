@@ -20,6 +20,7 @@ python -m venv .venv
 | `test_duplicates.py` | Duplicate detection (true copies found, look-alikes kept), caption carried over to the kept copy, read-only inspector |
 | `test_duplicates_log.py` | `duplicates.log` in report-only and set-aside mode |
 | `test_embedded_tags.py` | Grabber/exiftool tags → captions; WD tagger only for untagged images; renaming keeps everything linked |
+| `test_tag_additions.py` | Auto-Caption's "add the tagger's tags to captions with fewer than N tags": which captions count as short (existing `.txt`, captions from embedded tags), what is appended and what is kept, no tag twice, the record of the captions as they were, failures, and nothing different with the number at 0 |
 | `test_heic.py`, `test_media_*.py`, `test_other_formats.py` | Video/GIF/AVIF/JXL/HEIC/PSD/TIFF… conversion, frame extraction, messages |
 | `test_rename.py` | Rename to Numbers: undo when a file is locked part-way, letter-case pairing, training interlock |
 | `test_moss.py` | MOSS-Image in the app: caption sources and the trigger word, the files a run writes, model-file checks, memory options, per-model preview settings, Resume Run and Train More choosing the trainer, older `settings.json`, the controls shown for each model |

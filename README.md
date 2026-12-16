@@ -6,14 +6,14 @@ This is a fork of [ThetaCursed/Anima-TrainFlow](https://github.com/ThetaCursed/A
 
 `Raw Images` ➔ `Smart Resize & Crop` ➔ `Auto-Tag` ➔ `Inspect` ➔ `Train` ➔ `Compare Checkpoints` ➔ `Ready LoRA`
 
-> **Current version: 1.20** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
+> **Current version: 1.21** — see [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/new525/Anima-TrainFlow-fork/releases).
 > Fork versions are numbered independently of upstream. Fork 1.1 was built on upstream's v1.1.0 code.
 
 ---
 
 ## How this fork differs from upstream
 
-| | Upstream (v1.1.0) | This fork (1.20) |
+| | Upstream (v1.1.0) | This fork (1.21) |
 |---|---|---|
 | **Models** | Anima 2B | Anima 2B and MOSS-Image |
 | **Refreshing the page during training** | The trainer hangs on a full output pipe, keeping its VRAM, and Stop can no longer reach it | Training carries on; any tab shows the live run |
@@ -97,7 +97,7 @@ Run **`start_trainer.bat`**; the UI opens in your browser. Pick the model under 
   * **1.4** adds `pillow-jxl-plugin` for JPEG XL and `pillow-heif` for HEIC.
   * **1.5** through **1.13** add no dependencies. (1.9 lists `pandas` and `psutil` explicitly, but they were already installed.)
   * **1.14** replaces the bundled sd-scripts with v0.13.1, which needs newer `transformers`, `diffusers`, `accelerate`, `safetensors` and `huggingface-hub`. **Re-run `Install_Requirements.bat`**; training won't start on the old packages.
-  * **1.15** to **1.20** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
+  * **1.15** to **1.21** add no dependencies. 1.16 adds two folders to `python_embeded` (`Include`, `libs`) that Triton needs.
   * **If you installed Triton on a card older than the RTX 30 series** and stay on 1.16 or older, remove it, or MOSS-Image training stops at its first step: `python_embeded\python.exe -m pip uninstall -y triton-windows`. From 1.17 on it is left unused on such a card.
 
 ---
@@ -143,6 +143,15 @@ Then:
      * **Format:** tags are rewritten to Anima's caption format — lowercase, spaces instead of underscores, `@` before artists, and the model card's order: meta, 1girl/1boy…, character, series, artist, general.
      * **Parentheses stay plain**, e.g. `hatsune miku (cosplay)`, in embedded and WD-tagger captions alike. Training reads captions literally, while Forge and ComfyUI strip a prompt's `\(` back to `(` before the text encoder sees it. So the backslash belongs in your prompts, not in captions.
      * **Turn it off** with *Use tags embedded in the images first*.
+   * **Short captions can get the tagger's tags added.** Set *Add the tagger's tags to captions with fewer than this many tags* to a number; 0, the default, leaves it off.
+     * **Which captions:** a `.txt` that is already there, and a caption this run has just made from embedded tags. Each is counted by its comma-separated tags, and one with fewer than your number goes to the tagger.
+     * **What is added:** the tagger's tags the caption doesn't have yet, after the caption's own. What it held stays as written, in its place. A tag counts as already there whatever its letter case, `_` or space, `\(` or `(`.
+     * **All of them, not just enough to reach the number:** a caption with 3 tags and a limit of 10 gets everything the tagger found above its thresholds.
+     * **This changes existing `.txt` files without *Overwrite* being ticked.** Before the first one is touched, the captions as they are go to `caption_additions_<time>.json` in the dataset folder, so any of them can be put back.
+     * **With *Overwrite* ticked** existing captions are replaced as before; adding then only concerns captions made from embedded tags.
+     * **Run it twice** and the second run finds nothing to do, unless a caption is still under the number. Then the tagger looks again and adds only what is new, usually nothing.
+     * **A `.txt` holding sentences** is counted by its commas like any other, so it looks short and gets tags appended. Leave the number at 0 for a folder whose `.txt` files are prose.
+     * **Kagami adds no character names**, since it has none.
    * **Recommended Grabber setup.** In Grabber's Exiftool metadata settings, set the key to `Subject` and the value to `%all:includenamespace,unsafe,separator=;%`.
      * The namespaces tell the app which tags are artists, characters and series, so it can add the `@` and order them.
      * `Subject` is stored as XMP, which keeps non-English tags. `Keywords` is stored as IPTC in JPG and PNG, which turns them into `????` when the file is saved.
